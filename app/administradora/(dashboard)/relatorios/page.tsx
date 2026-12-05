@@ -180,7 +180,32 @@ function normalizarSexo(valor: string | null | undefined): string {
   return v
 }
 
+function extrairMatriculaRelatorio(obj: BeneficiarioRow): string {
+  return (
+    valorCampoRobusto(obj, [
+      "matricula",
+      "numero_carteirinha",
+      "carteirinha",
+      "matricula_saude",
+      "matricula saude",
+    ]) || ""
+  )
+}
+
+function extrairMatriculaOdontoRelatorio(obj: BeneficiarioRow): string {
+  return (
+    valorCampoRobusto(obj, [
+      "matricula_odonto",
+      "numero_carteirinha_odonto",
+      "carteirinha_odonto",
+      "matricula odonto",
+    ]) || ""
+  )
+}
+
 const EXTRA_COLUMN_OPTIONS: ExtraColumnOption[] = [
+  { key: "matricula", label: "Matrícula", getValue: (b) => extrairMatriculaRelatorio(b) || "-" },
+  { key: "matricula_odonto", label: "Matrícula odonto", getValue: (b) => extrairMatriculaOdontoRelatorio(b) || "-" },
   { key: "cpf_titular", label: "CPF do Titular", getValue: (b) => formatarCpf(valorCampoRobusto(b, ["cpf_titular", "cpf titular"])) || "-" },
   { key: "data_nascimento", label: "Data de Nascimento", getValue: (b) => formatarData(valorCampoRobusto(b, ["data_nascimento", "data nascimento", "dt_nascimento"])) || "-" },
   { key: "idade", label: "Idade", getValue: (b) => (b?.idade != null && String(b.idade).trim() !== "" ? Number(b.idade) : "-") },

@@ -2,6 +2,12 @@ import { NextRequest, NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase-admin"
 import { getCurrentTenantId } from "@/lib/tenant-query-helper"
 import { resolveTenantIdForAdministradora } from "@/lib/resolve-tenant-administradora"
+import {
+  carregarMatriculasOdontoPorClienteAdministradora,
+  carregarMatriculasPorClienteAdministradora,
+  resolverMatriculaOdontoVida,
+  resolverMatriculaVida,
+} from "@/lib/matricula-beneficiario"
 
 /**
  * GET /api/administradora/vidas-importadas?grupo_id=xxx
@@ -102,7 +108,37 @@ export async function GET(request: NextRequest) {
       from += PAGINAS_EM_PARALELO * PAGE_SIZE
     }
 
-    return NextResponse.json(allData)
+    const caIds = allData
+      .map((row) => String((row as { cliente_administradora_id?: string })?.cliente_administradora_id || "").trim())
+      .filter(Boolean)
+    let matriculaPorCa = new Map<string, string>()
+    let matriculaOdontoPorCa = new Map<string, string>()
+    try {
+      matriculaPorCa = await carregarMatriculasPorClienteAdministradora(supabaseAdmin, caIds)
+    } catch (err) {
+      console.warn("vidas-importadas: não foi possível carregar matrículas de contrato", err)
+    }
+    try {
+      matriculaOdontoPorCa = await carregarMatriculasOdontoPorClienteAdministradora(supabaseAdmin, caIds)
+    } catch (err) {
+      console.warn("vidas-importadas: não foi possível carregar matrículas odonto de contrato", err)
+    }
+
+    const enriquecidas = allData.map((row) => {
+      const vida = (row || {}) as Record<string, unknown>
+      const matricula = resolverMatriculaVida(vida, matriculaPorCa)
+      const matriculaOdonto = resolverMatriculaOdontoVida(vida, matriculaOdontoPorCa)
+      return {
+        ...vida,
+        matricula,
+        matricula_odonto: matriculaOdonto,
+        numero_carteirinha: String(vida.numero_carteirinha || "").trim() || matricula || null,
+        numero_carteirinha_odonto:
+          String(vida.numero_carteirinha_odonto || "").trim() || matriculaOdonto || null,
+      }
+    })
+
+    return NextResponse.json(enriquecidas)
   } catch (e: unknown) {
     console.error("Erro vidas-importadas:", e)
     return NextResponse.json(
