@@ -29,6 +29,8 @@ import {
   Users,
   CheckCircle,
   ArrowRightLeft,
+  FileSpreadsheet,
+  FileDown,
   type LucideIcon,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
@@ -446,6 +448,7 @@ export default function DetalhesGrupoPage() {
   const [corretorSelecionadoId, setCorretorSelecionadoId] = useState<string>("__nenhum__")
   const [salvandoCorretor, setSalvandoCorretor] = useState(false)
   const [selecionadosLote, setSelecionadosLote] = useState<Set<string>>(new Set())
+  const [exportandoRelatorio, setExportandoRelatorio] = useState<"" | "excel" | "pdf">("")
   const [modalCorretorLoteOpen, setModalCorretorLoteOpen] = useState(false)
   const [corretorLoteId, setCorretorLoteId] = useState<string>("")
   const [salvandoCorretorLote, setSalvandoCorretorLote] = useState(false)
@@ -935,6 +938,176 @@ export default function DetalhesGrupoPage() {
 
   function obterItensSelecionadosLote() {
     return clientes.filter((item) => selecionadosLote.has(chaveSelecaoItem(item)))
+  }
+
+  function slugArquivoGrupo(texto: string) {
+    return texto
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-zA-Z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .toLowerCase()
+      .slice(0, 48)
+  }
+
+  function descricaoFiltrosRelatorio() {
+    const partes: string[] = [modoLista === "cancelados" ? "Cancelados" : "Ativos"]
+    if (filtroTipo === "titular") partes.push("somente titulares")
+    if (filtroCorretora !== "todas") {
+      const nome = corretores.find((c) => c.id === filtroCorretora)?.nome
+      partes.push(nome ? `corretora ${nome}` : "corretora filtrada")
+    }
+    if (filtroPrefixoMatricula !== "todas") partes.push(`matrícula ${filtroPrefixoMatricula}`)
+    if (filtroSemCorretor) partes.push("sem corretor")
+    if (filtroSemMatricula) partes.push("sem matrícula")
+    if (filtroClientesNovos) partes.push("clientes novos")
+    if (filtroClientesAntigos) partes.push("clientes antigos")
+    if (filtroPagos) partes.push("última fatura paga")
+    if (filtro.trim()) partes.push(`busca "${filtro.trim()}"`)
+    return partes.join(" · ")
+  }
+
+  function obterItensParaRelatorio() {
+    const selecionados = obterItensSelecionadosLote()
+    if (selecionados.length > 0) return selecionados
+    return clientesFiltrados
+  }
+
+  function montarLinhasRelatorioGrupo(itens: any[]) {
+    return itens.map((item) => {
+      const vida = (item?._vida || {}) as Record<string, unknown>
+      const can = item?._cancelamento as
+        | {
+            status_fluxo?: string
+            data_solicitacao?: string
+            data_cancelamento_operadora?: string | null
+            motivo_solicitacao?: string | null
+          }
+        | undefined
+      const linha: Record<string, string | number> = {
+        Nome: String(item?.cliente?.nome || "-"),
+        Matrícula: obterMatriculaItem(item),
+        CPF: formatarCpf(item?.cliente?.cpf || item?.cliente?.cnpj) || "-",
+        Tipo: getTipoItem(item) === "titular" ? "Titular" : "Dependente",
+        Parentesco: String(vida.parentesco || item?.cliente?.parentesco || "-"),
+        Situação: String(item?.situacao || (modoLista === "cancelados" ? "Inativo" : "Ativo")),
+        Corretor: obterNomeCorretor(obterCorretorIdItem(item)),
+      }
+      if (modoLista === "cancelados") {
+        linha["Status cancelamento"] = rotuloStatusCancelamento(can?.status_fluxo)
+        linha["Solicitado em"] = formatarDataHora(can?.data_solicitacao)
+        linha["Operadora em"] = formatarDataCurta(can?.data_cancelamento_operadora)
+        linha["Motivo"] = String(can?.motivo_solicitacao || "").trim() || "-"
+      }
+      return linha
+    })
+  }
+
+  async function exportarRelatorioExcel() {
+    const itens = obterItensParaRelatorio()
+    if (itens.length === 0) {
+      toast.info("Não há beneficiários para exportar. Aplique um filtro ou selecione clientes.")
+      return
+    }
+    try {
+      setExportandoRelatorio("excel")
+      const XLSX = await import("xlsx")
+      const linhas = montarLinhasRelatorioGrupo(itens)
+      const origem = obterItensSelecionadosLote().length > 0 ? "selecionados" : "filtrados"
+      const ws = XLSX.utils.json_to_sheet(linhas)
+      const wb = XLSX.utils.book_new()
+      XLSX.utils.book_append_sheet(wb, ws, "Beneficiarios")
+      const nomeGrupo = slugArquivoGrupo(grupo?.nome || "grupo")
+      XLSX.writeFile(
+        wb,
+        `relatorio-${nomeGrupo}-${origem}-${new Date().toISOString().slice(0, 10)}.xlsx`
+      )
+      toast.success(`Excel gerado com ${linhas.length} beneficiário(s).`)
+    } catch (error: unknown) {
+      toast.error(error instanceof Error ? error.message : "Erro ao exportar Excel")
+    } finally {
+      setExportandoRelatorio("")
+    }
+  }
+
+  async function exportarRelatorioPdf() {
+    const itens = obterItensParaRelatorio()
+    if (itens.length === 0) {
+      toast.info("Não há beneficiários para exportar. Aplique um filtro ou selecione clientes.")
+      return
+    }
+    try {
+      setExportandoRelatorio("pdf")
+      const jsPDF = (await import("jspdf")).default
+      const linhas = montarLinhasRelatorioGrupo(itens)
+      const origem = obterItensSelecionadosLote().length > 0 ? "selecionados" : "filtrados"
+      const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" })
+      const margin = 10
+      let y = 14
+      doc.setFontSize(13)
+      doc.setFont(undefined, "bold")
+      doc.text("Relatório de beneficiários", margin, y)
+      y += 6
+      doc.setFontSize(9)
+      doc.setFont(undefined, "normal")
+      doc.text(`Grupo: ${grupo?.nome || "-"}`, margin, y)
+      y += 5
+      doc.text(`Filtros: ${descricaoFiltrosRelatorio()}`, margin, y)
+      y += 5
+      doc.text(
+        `Origem: ${origem} · Total: ${linhas.length} · Gerado em: ${new Date().toLocaleString("pt-BR")}`,
+        margin,
+        y
+      )
+      y += 8
+
+      const headers = Object.keys(linhas[0] || {})
+      const usableWidth = 277
+      const colW = Math.max(18, Math.floor(usableWidth / Math.max(headers.length, 1)))
+      doc.setFont(undefined, "bold")
+      doc.setFontSize(8)
+      let x = margin
+      headers.forEach((h) => {
+        doc.text(String(h), x, y)
+        x += colW
+      })
+      y += 5
+      doc.setFont(undefined, "normal")
+
+      linhas.forEach((linha, index) => {
+        if (y > 190) {
+          doc.addPage("landscape", "a4")
+          y = 14
+          doc.setFont(undefined, "bold")
+          x = margin
+          headers.forEach((h) => {
+            doc.text(String(h), x, y)
+            x += colW
+          })
+          y += 5
+          doc.setFont(undefined, "normal")
+        }
+        if (index % 2 === 1) {
+          doc.setFillColor(248, 250, 252)
+          doc.rect(margin, y - 4, usableWidth, 6, "F")
+        }
+        x = margin
+        headers.forEach((h) => {
+          const valor = String(linha[h] ?? "-")
+          doc.text(doc.splitTextToSize(valor, colW - 2)[0] || valor.slice(0, 28), x, y)
+          x += colW
+        })
+        y += 6
+      })
+
+      const nomeGrupo = slugArquivoGrupo(grupo?.nome || "grupo")
+      doc.save(`relatorio-${nomeGrupo}-${origem}-${new Date().toISOString().slice(0, 10)}.pdf`)
+      toast.success(`PDF gerado com ${linhas.length} beneficiário(s).`)
+    } catch (error: unknown) {
+      toast.error(error instanceof Error ? error.message : "Erro ao exportar PDF")
+    } finally {
+      setExportandoRelatorio("")
+    }
   }
 
   function abrirModalMudarGrupo() {
@@ -1625,6 +1798,54 @@ export default function DetalhesGrupoPage() {
             )}
           </div>
           <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={exportandoRelatorio !== "" || obterItensParaRelatorio().length === 0}
+              onClick={() => void exportarRelatorioExcel()}
+              title={
+                totalSelecionadosLote > 0
+                  ? `Exportar ${totalSelecionadosLote} selecionado(s)`
+                  : `Exportar ${clientesFiltrados.length} filtrado(s)`
+              }
+            >
+              {exportandoRelatorio === "excel" ? (
+                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              ) : (
+                <FileSpreadsheet className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              Excel
+              {totalSelecionadosLote > 0
+                ? ` (${totalSelecionadosLote})`
+                : clientesFiltrados.length > 0
+                  ? ` (${clientesFiltrados.length})`
+                  : ""}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={exportandoRelatorio !== "" || obterItensParaRelatorio().length === 0}
+              onClick={() => void exportarRelatorioPdf()}
+              title={
+                totalSelecionadosLote > 0
+                  ? `Exportar ${totalSelecionadosLote} selecionado(s)`
+                  : `Exportar ${clientesFiltrados.length} filtrado(s)`
+              }
+            >
+              {exportandoRelatorio === "pdf" ? (
+                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              ) : (
+                <FileDown className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              PDF
+              {totalSelecionadosLote > 0
+                ? ` (${totalSelecionadosLote})`
+                : clientesFiltrados.length > 0
+                  ? ` (${clientesFiltrados.length})`
+                  : ""}
+            </Button>
             {modoLista === "cancelados" && (
               <Button
                 type="button"
