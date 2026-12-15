@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { FileDown, FileSpreadsheet, Search } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
+import { Checkbox } from "@/components/ui/checkbox"
 import { formatarData, formatarMoeda } from "@/utils/formatters"
 import { cn } from "@/lib/utils"
 
@@ -15,6 +16,7 @@ type LinhaComissao = {
   fatura_id: string
   cliente_administradora_id: string
   cliente_nome: string
+  cliente_cancelado?: boolean
   corretor_id: string | null
   corretor_nome: string
   numero_fatura: string | null
@@ -81,6 +83,9 @@ export default function RelatorioComissaoPage() {
   const [totalFaturas, setTotalFaturas] = useState(0)
   const [totalComissao, setTotalComissao] = useState(0)
   const [totalClientesDistintos, setTotalClientesDistintos] = useState(0)
+  const [totalClientesCancelados, setTotalClientesCancelados] = useState(0)
+  const [totalFaturasCancelados, setTotalFaturasCancelados] = useState(0)
+  const [totalComissaoCancelados, setTotalComissaoCancelados] = useState(0)
   const [corretorNome, setCorretorNome] = useState("")
   const [paginaAtual, setPaginaAtual] = useState(1)
   const [loading, setLoading] = useState(false)
@@ -89,12 +94,14 @@ export default function RelatorioComissaoPage() {
   const [financeiras, setFinanceiras] = useState<Financeira[]>([])
   const [exportandoPDF, setExportandoPDF] = useState(false)
   const [exportandoExcel, setExportandoExcel] = useState(false)
+  const [relatorioGerado, setRelatorioGerado] = useState(false)
 
   const [mesRef, setMesRef] = useState("")
   const [anoRef, setAnoRef] = useState("")
   const [corretorId, setCorretorId] = useState<string>(CORRETOR_TODAS)
   const [financeiraFiltro, setFinanceiraFiltro] = useState<string>("todos")
   const [percentualStr, setPercentualStr] = useState("10")
+  const [ocultarCancelados, setOcultarCancelados] = useState(true)
 
   useEffect(() => {
     const administradora = getAdministradoraLogada()
@@ -156,6 +163,7 @@ export default function RelatorioComissaoPage() {
       url.searchParams.set("ano", anoRef)
       url.searchParams.set("corretor_id", corretorId)
       url.searchParams.set("percentual", String(pct))
+      url.searchParams.set("ocultar_cancelados", ocultarCancelados ? "true" : "false")
       if (financeiraFiltro && financeiraFiltro !== "todos") {
         url.searchParams.set("financeira_id", financeiraFiltro)
       }
@@ -177,10 +185,21 @@ export default function RelatorioComissaoPage() {
       setTotalFaturas(Number(data?.total_valor_faturas ?? 0))
       setTotalComissao(Number(data?.total_comissao ?? 0))
       setTotalClientesDistintos(Number(data?.total_clientes_distintos ?? 0))
+      setTotalClientesCancelados(Number(data?.total_clientes_cancelados ?? 0))
+      setTotalFaturasCancelados(Number(data?.total_faturas_cancelados ?? 0))
+      setTotalComissaoCancelados(Number(data?.total_comissao_cancelados ?? 0))
       setCorretorNome(String(data?.corretor?.nome || ""))
       setPaginaAtual(1)
+      setRelatorioGerado(true)
       if (!data?.linhas?.length) {
-        toast.info("Nenhuma fatura paga encontrada para os filtros selecionados.")
+        const nCancel = Number(data?.total_clientes_cancelados ?? 0)
+        if (ocultarCancelados && nCancel > 0) {
+          toast.info(
+            `Nenhuma fatura visível. ${nCancel} cliente(s) cancelado(s) estavam no período e foram ocultos.`
+          )
+        } else {
+          toast.info("Nenhuma fatura paga encontrada para os filtros selecionados.")
+        }
       }
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Erro ao buscar relatório")
@@ -188,7 +207,11 @@ export default function RelatorioComissaoPage() {
       setTotalFaturas(0)
       setTotalComissao(0)
       setTotalClientesDistintos(0)
+      setTotalClientesCancelados(0)
+      setTotalFaturasCancelados(0)
+      setTotalComissaoCancelados(0)
       setCorretorNome("")
+      setRelatorioGerado(false)
     } finally {
       setLoading(false)
     }
@@ -321,6 +344,7 @@ export default function RelatorioComissaoPage() {
         Qtd: idx + 1,
         Corretora: item.corretor_nome || "-",
         Cliente: item.cliente_nome || "-",
+        SituacaoCliente: item.cliente_cancelado ? "Cancelado" : "Ativo",
         NumeroFatura: item.numero_fatura || "-",
         Vencimento: item.vencimento ? formatarData(item.vencimento) : "-",
         StatusBoleto: rotuloStatusBoleto(item.status_boleto),
@@ -339,6 +363,10 @@ export default function RelatorioComissaoPage() {
         { Campo: "Total clientes distintos", Valor: totalClientesDistintos },
         { Campo: "Soma valores faturas", Valor: totalFaturas },
         { Campo: "Total comissão", Valor: totalComissao },
+        { Campo: "Ocultar cancelados", Valor: ocultarCancelados ? "Sim" : "Não" },
+        { Campo: "Clientes cancelados no período", Valor: totalClientesCancelados },
+        { Campo: "Faturas de cancelados", Valor: totalFaturasCancelados },
+        { Campo: "Comissão dos cancelados", Valor: totalComissaoCancelados },
       ])
       XLSX.utils.book_append_sheet(wb, meta, "Resumo")
       XLSX.writeFile(wb, `relatorio-comissao-${anoRef}-${mesRef}.xlsx`)
@@ -365,7 +393,8 @@ export default function RelatorioComissaoPage() {
           Faturas <strong>pagas</strong> com <strong>vencimento</strong> no mês de referência. Filtre por{" "}
           <strong>financeira</strong> e <strong>corretor</strong> para validar a origem de cada cobrança. Use{" "}
           <strong>Todas as corretoras</strong> para consolidar. A comissão de cada linha é o percentual sobre o valor
-          da fatura.
+          da fatura. Marque <strong>Ocultar clientes cancelados</strong> para tirar do total quem está cancelado no
+          sistema (status cancelado ou sem vidas ativas).
         </p>
       </div>
 
@@ -446,15 +475,38 @@ export default function RelatorioComissaoPage() {
             </Button>
           </div>
         </div>
+        <label className="mb-4 flex items-center gap-2 text-sm text-gray-700 cursor-pointer select-none w-fit">
+          <Checkbox
+            checked={ocultarCancelados}
+            onCheckedChange={(v) => setOcultarCancelados(v === true)}
+          />
+          Ocultar clientes cancelados
+        </label>
 
-        {linhas.length > 0 && (
+        {relatorioGerado && (
           <>
             <p className="text-sm text-slate-600 mb-3">
               <span className="font-semibold text-slate-800">{linhas.length}</span> fatura
               {linhas.length !== 1 ? "s" : ""} ·{" "}
               <span className="font-semibold text-slate-800">{totalClientesDistintos}</span> cliente
               {totalClientesDistintos !== 1 ? "s" : ""} distinto{totalClientesDistintos !== 1 ? "s" : ""}
+              {totalClientesCancelados > 0 && (
+                <>
+                  {" "}
+                  ·{" "}
+                  <span className="font-semibold text-amber-800">{totalClientesCancelados}</span> cliente
+                  {totalClientesCancelados !== 1 ? "s" : ""} cancelado
+                  {totalClientesCancelados !== 1 ? "s" : ""} ({totalFaturasCancelados} fatura
+                  {totalFaturasCancelados !== 1 ? "s" : ""}
+                  {ocultarCancelados ? " ocultas" : " no relatório"}
+                  {totalComissaoCancelados > 0
+                    ? ` · ${formatarMoeda(totalComissaoCancelados)} de comissão`
+                    : ""}
+                  )
+                </>
+              )}
             </p>
+            {linhas.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 mb-4">
               <Button variant="outline" size="sm" onClick={() => void exportarPDF()} disabled={exportandoPDF}>
                 <FileDown className="h-4 w-4 mr-2" />
@@ -465,6 +517,7 @@ export default function RelatorioComissaoPage() {
                 {exportandoExcel ? "Excel…" : "Exportar Excel"}
               </Button>
             </div>
+            )}
           </>
         )}
 
@@ -501,7 +554,19 @@ export default function RelatorioComissaoPage() {
                       >
                         <td className="px-2 py-2 text-center tabular-nums text-gray-600">{numGlobal}</td>
                         <td className="px-3 py-2 text-gray-800">{row.corretor_nome}</td>
-                        <td className="px-3 py-2 text-gray-900">{row.cliente_nome}</td>
+                        <td className="px-3 py-2 text-gray-900">
+                          <span className="inline-flex items-center gap-2">
+                            {row.cliente_nome}
+                            {row.cliente_cancelado ? (
+                              <Badge
+                                variant="outline"
+                                className="font-medium text-[10px] leading-tight shadow-none bg-gray-100 text-gray-800 border-transparent"
+                              >
+                                Cancelado
+                              </Badge>
+                            ) : null}
+                          </span>
+                        </td>
                         <td className="px-3 py-2 text-gray-700 tabular-nums">{row.numero_fatura || "—"}</td>
                         <td className="px-3 py-2 text-gray-700">
                           {row.vencimento ? formatarData(row.vencimento) : "—"}

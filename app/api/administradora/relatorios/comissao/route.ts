@@ -10,6 +10,7 @@ import {
   corretorCombinaComFiltro,
   montarMapaCorretorPorCliente,
 } from "@/lib/corretor-cliente-vinculo"
+import { identificarClientesCancelados } from "@/lib/comissao-clientes-cancelados"
 
 type FaturaRow = {
   id: string
@@ -61,6 +62,12 @@ export async function GET(request: NextRequest) {
     const corretorIdParam = request.nextUrl.searchParams.get("corretor_id")?.trim() || ""
     const financeiraIdParam = request.nextUrl.searchParams.get("financeira_id")?.trim() || ""
     const pctRaw = request.nextUrl.searchParams.get("percentual")
+    const ocultarCanceladosParam = request.nextUrl.searchParams.get("ocultar_cancelados")?.trim().toLowerCase() || ""
+    const ocultarCancelados =
+      ocultarCanceladosParam === "" ||
+      ocultarCanceladosParam === "1" ||
+      ocultarCanceladosParam === "true" ||
+      ocultarCanceladosParam === "sim"
 
     if (!administradoraId) {
       return NextResponse.json({ error: "administradora_id é obrigatório" }, { status: 400 })
@@ -159,11 +166,10 @@ export async function GET(request: NextRequest) {
       )
     )
 
-    const mapaCorretorCliente = await montarMapaCorretorPorCliente(
-      clienteIds,
-      administradoraId,
-      tenantId
-    )
+    const [mapaCorretorCliente, clientesCancelados] = await Promise.all([
+      montarMapaCorretorPorCliente(clienteIds, administradoraId, tenantId),
+      identificarClientesCancelados(clienteIds, administradoraId, tenantId),
+    ])
 
     const idsCorretorSemNome = Array.from(
       new Set(
@@ -181,6 +187,7 @@ export async function GET(request: NextRequest) {
       fatura_id: string
       cliente_administradora_id: string
       cliente_nome: string
+      cliente_cancelado: boolean
       corretor_id: string | null
       corretor_nome: string
       numero_fatura: string | null
@@ -190,6 +197,11 @@ export async function GET(request: NextRequest) {
       percentual_comissao: number
       valor_comissao: number
     }> = []
+
+    const idsCanceladosNoRelatorio = new Set<string>()
+    let faturasCancelados = 0
+    let valorFaturasCancelados = 0
+    let valorComissaoCancelados = 0
 
     for (const f of faturas) {
       const cid = String(f.cliente_administradora_id || "").trim()
@@ -211,12 +223,23 @@ export async function GET(request: NextRequest) {
         continue
       }
 
+      const clienteCancelado = clientesCancelados.has(cid)
+      const valor = Number(f.valor ?? 0)
+      const valorComissao = Number(((valor * percentual) / 100).toFixed(2))
+      if (clienteCancelado) {
+        idsCanceladosNoRelatorio.add(cid)
+        faturasCancelados += 1
+        valorFaturasCancelados += valor
+        valorComissaoCancelados += valorComissao
+      }
+      if (ocultarCancelados && clienteCancelado) {
+        continue
+      }
+
       const nomeCor =
         nomePorCorretorId.get(corretorClienteId) ||
         `Corretor ${String(corretorClienteId).slice(0, 8)}…`
 
-      const valor = Number(f.valor ?? 0)
-      const valorComissao = Number(((valor * percentual) / 100).toFixed(2))
       const statusBoleto = faturaEstaPaga(String(f.status || ""), f.pagamento_data)
         ? "paga"
         : normalizarStatusFatura(String(f.status || ""))
@@ -225,6 +248,7 @@ export async function GET(request: NextRequest) {
         fatura_id: f.id,
         cliente_administradora_id: cid,
         cliente_nome: String(f.cliente_nome || "Cliente"),
+        cliente_cancelado: clienteCancelado,
         corretor_id: corretorClienteId,
         corretor_nome: nomeCor,
         numero_fatura: f.numero_fatura ?? null,
@@ -248,12 +272,17 @@ export async function GET(request: NextRequest) {
       financeira: financeiraIdParam
         ? { id: financeiraIdParam, nome: nomeFinanceiraPorId }
         : null,
+      ocultar_cancelados: ocultarCancelados,
       criterio:
-        "Faturas quitadas (paga/pago ou com pagamento_data), vencimento no mês/ano, filtro opcional por financeira, e cliente com corretor no contrato, na proposta ou na vida importada.",
+        "Faturas quitadas (paga/pago ou com pagamento_data), vencimento no mês/ano, filtro opcional por financeira, e cliente com corretor no contrato, na proposta ou na vida importada. Clientes cancelados (status cancelado ou sem vidas ativas) podem ser ocultados.",
       total_registros: linhas.length,
       total_clientes_distintos: new Set(linhas.map((l) => l.cliente_administradora_id)).size,
       total_valor_faturas: Number(totalFaturas.toFixed(2)),
       total_comissao: totalComissao,
+      total_clientes_cancelados: idsCanceladosNoRelatorio.size,
+      total_faturas_cancelados: faturasCancelados,
+      total_valor_faturas_cancelados: Number(valorFaturasCancelados.toFixed(2)),
+      total_comissao_cancelados: Number(valorComissaoCancelados.toFixed(2)),
       linhas,
     })
   } catch (e: unknown) {
