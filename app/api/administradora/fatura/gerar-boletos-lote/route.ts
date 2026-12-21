@@ -24,6 +24,7 @@ export async function POST(request: NextRequest) {
       clientes,
       incluir_isolados,
       grupo_id,
+      pular_checagem_isolamento,
     } = body
 
     if (
@@ -43,8 +44,10 @@ export async function POST(request: NextRequest) {
     }
 
     const incluirIsolados = incluir_isolados === true || incluir_isolados === "true"
+    const pularIsolamento =
+      pular_checagem_isolamento === true || pular_checagem_isolamento === "true"
     let isolados = new Set<string>()
-    if (!incluirIsolados && grupo_id) {
+    if (!incluirIsolados && !pularIsolamento && grupo_id) {
       try {
         const vidas = await carregarVidasGrupoParaIsolamento(String(grupo_id), String(administradora_id))
         isolados = clienteIdsIsolados(vidas)

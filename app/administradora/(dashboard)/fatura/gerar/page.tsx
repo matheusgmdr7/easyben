@@ -63,6 +63,12 @@ import {
   sugerirDiasAtivos,
   DIAS_BASE_MES_PRO_RATA,
 } from "@/lib/desconto-pro-rata-fatura"
+import {
+  acrescentarGeradosCheckpoint,
+  lerCheckpointLote,
+  mesclarBoletosComCheckpoint,
+  type BoletoCheckpoint,
+} from "@/lib/fatura-lote-checkpoint"
 
 interface ClienteFatura {
   id: string
@@ -255,7 +261,6 @@ function FaturaGerarPageContent() {
     try {
       setLoadingClientes(true)
       setErroCarregarClientes(null)
-      setClientes([])
       const res = await fetch(
         `/api/administradora/grupos/${grupoId}/clientes-fatura?administradora_id=${encodeURIComponent(administradoraId)}`
       )
@@ -268,34 +273,47 @@ function FaturaGerarPageContent() {
       if (!options?.silent) {
         toast.error(msg)
       }
-      setClientes([])
     } finally {
       setLoadingClientes(false)
     }
   }
 
-  async function carregarBoletosDoGrupo(grupoId: string, options?: { silent?: boolean }) {
+  async function carregarBoletosDoGrupo(grupoId: string, options?: { silent?: boolean; mes?: string }) {
     if (!administradoraId) return
+    const mes =
+      options?.mes && options.mes !== "todos"
+        ? options.mes
+        : mesVencimentoBoletos && mesVencimentoBoletos !== "todos"
+          ? mesVencimentoBoletos
+          : ""
     try {
       setLoadingBoletos(true)
-      const res = await fetch(
-        `/api/administradora/fatura/boletos-grupo?grupo_id=${encodeURIComponent(grupoId)}&administradora_id=${encodeURIComponent(administradoraId)}`
-      )
+      const url = new URL("/api/administradora/fatura/boletos-grupo", window.location.origin)
+      url.searchParams.set("grupo_id", grupoId)
+      url.searchParams.set("administradora_id", administradoraId)
+      if (mes) url.searchParams.set("mes_vencimento", mes)
+      const res = await fetch(url.toString())
       const data = await res.json().catch(() => ({}))
       if (res.ok) {
-        setBoletosGrupo(Array.isArray(data) ? data : [])
+        const lista = Array.isArray(data) ? (data as BoletoGrupo[]) : []
+        const ck = mes ? lerCheckpointLote(administradoraId, grupoId, mes) : null
+        setBoletosGrupo(mesclarBoletosComCheckpoint(lista, ck) as BoletoGrupo[])
       } else {
-        setBoletosGrupo([])
         const msg = typeof (data as { error?: string }).error === "string" ? (data as { error: string }).error : ""
         if (!options?.silent && msg) {
           toast.error(msg)
+        }
+        if (mes && administradoraId) {
+          const ck = lerCheckpointLote(administradoraId, grupoId, mes)
+          if (ck?.gerados?.length) {
+            setBoletosGrupo((prev) => mesclarBoletosComCheckpoint(prev, ck) as BoletoGrupo[])
+          }
         }
       }
     } catch (e) {
       if (!options?.silent) {
         toast.error(e instanceof Error ? e.message : "Erro ao carregar boletos do grupo")
       }
-      setBoletosGrupo([])
     } finally {
       setLoadingBoletos(false)
     }
@@ -323,13 +341,12 @@ function FaturaGerarPageContent() {
     setFiltroDiaVencimento("todos")
     setDiaVencimentoBoletos("todos")
     const hoje = new Date()
-    setMesVencimentoBoletos(
-      `${hoje.getFullYear()}-${String(hoje.getMonth() + 1).padStart(2, "0")}`
-    )
+    const mesAtual = `${hoje.getFullYear()}-${String(hoje.getMonth() + 1).padStart(2, "0")}`
+    setMesVencimentoBoletos(mesAtual)
     setPaginaBoletos(1)
     setPaginaClientes(1)
     setListaClientesAba("elegiveis")
-    await carregarBoletosDoGrupo(grupo.id, { silent: true })
+    await carregarBoletosDoGrupo(grupo.id, { silent: true, mes: mesAtual })
     await carregarClientesDoGrupo(grupo.id, { silent: true })
   }
 
@@ -1001,6 +1018,7 @@ function FaturaGerarPageContent() {
           taxa_administracao: taxaNum > 0 ? taxaNum : undefined,
           grupo_id: grupoSelecionado?.id,
           incluir_isolados: listaClientesAba === "isolados",
+          pular_checagem_isolamento: true,
           clientes: montarClientesPayloadLote(clientesChunk),
         }),
       })
@@ -1030,9 +1048,59 @@ function FaturaGerarPageContent() {
         cliente_administradora_id?: string
         cliente_nome?: string
         boleto_url?: string
+        invoice_url?: string
+        fatura_id?: string
+        numero_fatura?: string
+        valor?: number
         error?: string
         http_status?: number
       }>
+    }
+
+    function incorporarSucessosLote(
+      part: Array<{
+        success: boolean
+        cliente_administradora_id?: string
+        cliente_nome?: string
+        boleto_url?: string
+        invoice_url?: string
+        fatura_id?: string
+        numero_fatura?: string
+        valor?: number
+      }>
+    ) {
+      const venc = vencimentoLote.trim().slice(0, 10)
+      const mes = obterAnoMes(venc)
+      const novos: BoletoGrupo[] = part
+        .filter((r) => r.success && r.cliente_administradora_id)
+        .map((r) => ({
+          id: String(r.fatura_id || `tmp-${r.cliente_administradora_id}`),
+          cliente_administradora_id: String(r.cliente_administradora_id),
+          cliente_nome: r.cliente_nome || "Cliente",
+          numero_fatura: r.numero_fatura,
+          valor_total: Number(r.valor ?? 0),
+          status: "pendente",
+          data_vencimento: venc,
+          data_geracao: new Date().toISOString(),
+          boleto_url: r.boleto_url,
+          invoice_url: r.invoice_url || r.boleto_url,
+        }))
+      if (novos.length === 0) return
+      setBoletosGrupo((prev) => {
+        const ids = new Set(prev.map((b) => b.id))
+        const clientesMes = new Set(
+          prev
+            .filter((b) => obterAnoMes(b.data_vencimento) === mes)
+            .map((b) => b.cliente_administradora_id)
+        )
+        const extra = novos.filter(
+          (n) => !ids.has(n.id) && !clientesMes.has(n.cliente_administradora_id)
+        )
+        return extra.length ? [...extra, ...prev] : prev
+      })
+      if (administradoraId && grupoSelecionado && mes) {
+        acrescentarGeradosCheckpoint(administradoraId, grupoSelecionado.id, mes, novos as BoletoCheckpoint[])
+      }
     }
 
     let avisoParcialExibido = false
@@ -1073,6 +1141,7 @@ function FaturaGerarPageContent() {
         try {
           const part = await executarUmChunk(chunk)
           todosResults.push(...part)
+          incorporarSucessosLote(part)
           const ok = part.filter((r) => r.success).length
           const fail = part.length - ok
           setProgressoLote((prev) =>
@@ -1088,7 +1157,7 @@ function FaturaGerarPageContent() {
         } catch (chunkErr) {
           if (todosResults.length > 0) {
             setResultadoLote(todosResults)
-            toast.warning("Lote interrompido após uma ou mais etapas concluídas.", {
+            toast.warning("Lote interrompido. Os boletos já gerados saíram da lista pendente; continue só com quem falta.", {
               description: chunkErr instanceof Error ? chunkErr.message : String(chunkErr),
               duration: 12000,
             })
@@ -1102,29 +1171,24 @@ function FaturaGerarPageContent() {
       const nOk = todosResults.filter((r) => r.success).length
       const nErr = todosResults.filter((r) => !r.success).length
       if (nErr > 0) {
-        toast.warning(`${nOk} boleto(s) gerado(s); ${nErr} falha(s). Veja o detalhe por cliente abaixo.`)
+        toast.warning(`${nOk} boleto(s) gerado(s); ${nErr} falha(s). Os gerados já não aparecem como pendentes.`)
       } else {
         toast.success(`${nOk} boleto(s) gerado(s).`)
       }
-      const sucessos = todosResults.filter((r) => r.success)
-      if (sucessos.length > 0) {
-        if (grupoSelecionado && administradoraId) {
-          await Promise.all([
-            carregarBoletosDoGrupo(grupoSelecionado.id, { silent: true }),
-            carregarClientesDoGrupo(grupoSelecionado.id, { silent: true }),
-          ])
-        }
-      }
       setSelecionadosLote(new Set())
+      if (grupoSelecionado && administradoraId) {
+        const mesLote = obterAnoMes(vencimentoLote.trim())
+        if (mesLote) setMesVencimentoBoletos(mesLote)
+        await carregarBoletosDoGrupo(grupoSelecionado.id, { silent: true, mes: mesLote || undefined })
+      }
     } catch (e: unknown) {
       if (!avisoParcialExibido) {
         toast.error(e instanceof Error ? e.message : "Erro ao gerar boletos em lote")
       }
       if (grupoSelecionado && administradoraId) {
-        await Promise.all([
-          carregarBoletosDoGrupo(grupoSelecionado.id, { silent: true }),
-          carregarClientesDoGrupo(grupoSelecionado.id, { silent: true }),
-        ])
+        const mesLote = obterAnoMes(vencimentoLote.trim())
+        if (mesLote) setMesVencimentoBoletos(mesLote)
+        await carregarBoletosDoGrupo(grupoSelecionado.id, { silent: true, mes: mesLote || undefined })
       }
     } finally {
       setGerandoLote(false)
@@ -1283,6 +1347,12 @@ function FaturaGerarPageContent() {
                           onValueChange={(v) => {
                             setMesVencimentoBoletos(v)
                             setPaginaBoletos(1)
+                            if (grupoSelecionado) {
+                              void carregarBoletosDoGrupo(grupoSelecionado.id, {
+                                silent: true,
+                                mes: v === "todos" ? undefined : v,
+                              })
+                            }
                           }}
                         >
                           <SelectTrigger className="h-10 w-full border-gray-200 bg-white">
@@ -1532,7 +1602,9 @@ function FaturaGerarPageContent() {
               </div>
               <p className="text-sm font-medium text-gray-800">{grupoSelecionado.nome}</p>
               <p className="text-sm text-gray-500 font-normal">
-                Lista titulares <strong className="font-medium text-gray-700">ainda sem fatura no mês</strong>. Use o isolamento para deixar quem precisa de revisão fora do lote, sem travar o restante do grupo. O desconto pró-rata (mensalidade ÷ 30 × dias ativos) é pontual e não altera o cadastro.
+                Lista titulares <strong className="font-medium text-gray-700">ainda sem fatura no mês</strong>.
+                Quem já teve boleto gerado (mesmo se o lote for interrompido) sai desta lista e aparece em Boletos gerados.
+                Em grupos grandes a geração segue em etapas; se parar, continue só com os pendentes.
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <Button

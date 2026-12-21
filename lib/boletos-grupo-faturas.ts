@@ -28,27 +28,37 @@ export async function buscarFaturasPorClienteIdsChunks(
   const byId = new Map<string, Record<string, unknown>>()
   const chunkSize = CHUNK_IN_CLIENTE_IDS
   const limitTotal = options.limitTotal
+  const PAGE = 1000
 
   for (let i = 0; i < unique.length; i += chunkSize) {
     const chunk = unique.slice(i, i + chunkSize)
-    let query = supabase
-      .from("faturas")
-      .select(select)
-      .in("cliente_administradora_id", chunk)
-      .eq("administradora_id", administradoraId)
+    let from = 0
+    for (;;) {
+      let query = supabase
+        .from("faturas")
+        .select(select)
+        .in("cliente_administradora_id", chunk)
+        .eq("administradora_id", administradoraId)
+        .order("id", { ascending: true })
+        .range(from, from + PAGE - 1)
 
-    if (options.vencimentoGte) query = query.gte("vencimento", options.vencimentoGte)
-    if (options.vencimentoLt) query = query.lt("vencimento", options.vencimentoLt)
+      if (options.vencimentoGte) query = query.gte("vencimento", options.vencimentoGte)
+      if (options.vencimentoLt) query = query.lt("vencimento", options.vencimentoLt)
 
-    const { data, error } = await query
+      const { data, error } = await query
 
-    if (error) {
-      console.error("[boletos-grupo] erro faturas chunk", { chunkIndex: i, message: error.message })
-      throw error
-    }
-    for (const row of data || []) {
-      const id = String((row as { id?: string }).id || "")
-      if (id) byId.set(id, row as Record<string, unknown>)
+      if (error) {
+        console.error("[boletos-grupo] erro faturas chunk", { chunkIndex: i, from, message: error.message })
+        throw error
+      }
+      const rows = (data || []) as Array<Record<string, unknown>>
+      for (const row of rows) {
+        const id = String((row as { id?: string }).id || "")
+        if (id) byId.set(id, row)
+      }
+      if (limitTotal != null && byId.size >= limitTotal) break
+      if (rows.length < PAGE) break
+      from += PAGE
     }
     if (limitTotal != null && byId.size >= limitTotal) break
   }

@@ -10,7 +10,7 @@ import {
 } from "@/lib/isolamento-faturamento"
 import { sugerirDiasAtivos } from "@/lib/desconto-pro-rata-fatura"
 
-export const maxDuration = 60
+export const maxDuration = 120
 
 type RegistroGenerico = Record<string, unknown>
 

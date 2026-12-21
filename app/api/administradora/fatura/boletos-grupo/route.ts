@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase-admin"
+
+export const maxDuration = 120
 import { resolveTenantIdForAdministradora } from "@/lib/resolve-tenant-administradora"
 import { getBoletoLinkFromFatura } from "@/lib/fatura-boleto-link"
 import { buscarFaturasPorClienteIdsChunks, limiteMesVencimento } from "@/lib/boletos-grupo-faturas"
