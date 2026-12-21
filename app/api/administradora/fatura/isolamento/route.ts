@@ -7,6 +7,7 @@ import {
   vidaIdsPorClienteAdministradora,
   vidasPorDataEntrada,
   vidasSemValorOuCpf,
+  titularesPreviewPorVidaIds,
   type LinhaLayoutIsolamento,
   type OrigemIsolamento,
 } from "@/lib/isolamento-faturamento"
@@ -24,7 +25,8 @@ export async function POST(request: NextRequest) {
     const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
     const administradoraId = String(body.administradora_id || "").trim()
     const grupoId = String(body.grupo_id || "").trim()
-    const acao = String(body.acao || "isolar").toLowerCase() === "liberar" ? "liberar" : "isolar"
+    const acaoRaw = String(body.acao || "isolar").toLowerCase()
+    const acao = acaoRaw === "liberar" ? "liberar" : acaoRaw === "preview" ? "preview" : "isolar"
     const motivo = body.motivo != null ? String(body.motivo).trim() : ""
     const origem = tipoOrigemSafe(body.origem)
 
@@ -76,11 +78,26 @@ export async function POST(request: NextRequest) {
       for (const id of vidasSemValorOuCpf(vidas, "sem_cpf")) vidaIds.add(id)
     }
 
+    const titulares = titularesPreviewPorVidaIds(vidas, vidaIds)
+
+    if (acao === "preview") {
+      return NextResponse.json({
+        success: true,
+        acao: "preview",
+        titulares,
+        vidas_afetadas: vidaIds.size,
+        encontrados_layout: encontradosLayout,
+        nao_encontrados: naoEncontrados,
+        aviso: titulares.length === 0 ? "Nenhum titular correspondeu aos critérios." : undefined,
+      })
+    }
+
     if (vidaIds.size === 0) {
       return NextResponse.json({
         success: true,
         acao,
         vidas_afetadas: 0,
+        titulares: [],
         encontrados_layout: encontradosLayout,
         nao_encontrados: naoEncontrados,
         aviso: "Nenhum titular correspondeu aos critérios.",
@@ -106,6 +123,7 @@ export async function POST(request: NextRequest) {
       success: true,
       acao,
       vidas_afetadas: atualizados,
+      titulares,
       encontrados_layout: encontradosLayout,
       nao_encontrados: naoEncontrados,
     })

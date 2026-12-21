@@ -227,6 +227,37 @@ export function casarLayoutComVidas(
   return { vidaIds: Array.from(vidaIds), naoEncontrados, encontrados }
 }
 
+export type TitularPreviewIsolamento = {
+  vida_id: string
+  cliente_administradora_id: string | null
+  nome: string
+  cpf: string
+  data_entrada: string | null
+  ja_isolado: boolean
+}
+
+/** Titulares únicos cobertos pelos ids de vida que o isolamento afetaria. */
+export function titularesPreviewPorVidaIds(vidas: VidaIso[], vidaIds: Iterable<string>): TitularPreviewIsolamento[] {
+  const idSet = new Set(Array.from(vidaIds).map((id) => String(id || "").trim()).filter(Boolean))
+  const porChave = new Map<string, TitularPreviewIsolamento>()
+  for (const v of vidas) {
+    const vid = String(v.id || "").trim()
+    if (!vid || !idSet.has(vid)) continue
+    const t = titularDaFamilia(vidas, v)
+    const chave = String(t.cliente_administradora_id || t.id || "").trim()
+    if (!chave || porChave.has(chave)) continue
+    porChave.set(chave, {
+      vida_id: String(t.id || ""),
+      cliente_administradora_id: t.cliente_administradora_id ? String(t.cliente_administradora_id) : null,
+      nome: String(t.nome || "—"),
+      cpf: limparCpf(String(t.cpf || "")),
+      data_entrada: extrairDataEntradaVida(t),
+      ja_isolado: Boolean(lerIsolamento(t.dados_adicionais)?.ativo),
+    })
+  }
+  return Array.from(porChave.values()).sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"))
+}
+
 export function vidasPorDataEntrada(
   vidas: VidaIso[],
   de?: string | null,

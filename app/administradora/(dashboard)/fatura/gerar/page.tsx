@@ -242,6 +242,18 @@ function FaturaGerarPageContent() {
   const [dataEntradaDe, setDataEntradaDe] = useState("")
   const [dataEntradaAte, setDataEntradaAte] = useState("")
   const [isolando, setIsolando] = useState(false)
+  const [passoIsolarData, setPassoIsolarData] = useState<"filtro" | "preview">("filtro")
+  const [carregandoPreviewIsolar, setCarregandoPreviewIsolar] = useState(false)
+  const [previewIsolar, setPreviewIsolar] = useState<
+    Array<{
+      vida_id: string
+      cliente_administradora_id: string | null
+      nome: string
+      cpf: string
+      data_entrada: string | null
+      ja_isolado: boolean
+    }>
+  >([])
   const [arquivoLayoutNome, setArquivoLayoutNome] = useState("")
   const [linhasLayout, setLinhasLayout] = useState<Array<{ nome: string; cpf: string }>>([])
   const [criterioSemValor, setCriterioSemValor] = useState(false)
@@ -1007,7 +1019,58 @@ function FaturaGerarPageContent() {
   function abrirModalIsolar(modo: typeof modoIsolar) {
     setModoIsolar(modo)
     setMotivoIsolar("")
+    setPassoIsolarData("filtro")
+    setPreviewIsolar([])
+    setCarregandoPreviewIsolar(false)
     setModalIsolarOpen(true)
+  }
+
+  function payloadIsolamentoAtual() {
+    const extras = [...(criterioSemValor ? ["sem_valor"] : []), ...(criterioSemCpf ? ["sem_cpf"] : [])]
+    return {
+      origem: modoIsolar === "layout" ? "layout" : modoIsolar === "data" ? "data_entrada" : "manual",
+      motivo: motivoIsolar,
+      cliente_ids: modoIsolar === "selecionados" ? selecionadosParaLote.map((c) => c.cliente_administradora_id) : [],
+      linhas_layout: modoIsolar === "layout" ? linhasLayout : [],
+      criterio_data: modoIsolar === "data" ? { de: dataEntradaDe || undefined, ate: dataEntradaAte || undefined } : undefined,
+      criterios_extras: extras,
+    }
+  }
+
+  async function carregarPreviewIsolarData() {
+    if (!administradoraId || !grupoSelecionado) return
+    if (!dataEntradaDe && !dataEntradaAte && !criterioSemValor && !criterioSemCpf) {
+      toast.error("Informe a data de entrada (de e/ou até) para avançar.")
+      return
+    }
+    setCarregandoPreviewIsolar(true)
+    setPreviewIsolar([])
+    try {
+      const res = await fetch("/api/administradora/fatura/isolamento", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          administradora_id: administradoraId,
+          grupo_id: grupoSelecionado.id,
+          acao: "preview",
+          ...payloadIsolamentoAtual(),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error((data as { error?: string }).error || "Erro ao carregar pessoas do filtro")
+      const lista = Array.isArray((data as { titulares?: unknown[] }).titulares)
+        ? ((data as { titulares: typeof previewIsolar }).titulares || [])
+        : []
+      setPreviewIsolar(lista)
+      setPassoIsolarData("preview")
+      if (lista.length === 0) {
+        toast.info((data as { aviso?: string }).aviso || "Nenhuma pessoa encontrada nesse período.")
+      }
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : "Erro ao carregar pessoas do filtro")
+    } finally {
+      setCarregandoPreviewIsolar(false)
+    }
   }
 
   async function lerPlanilhaIsolamento(file: File) {
@@ -2542,21 +2605,53 @@ function FaturaGerarPageContent() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={modalIsolarOpen} onOpenChange={setModalIsolarOpen}>
-        <DialogContent className="sm:max-w-lg rounded-xl">
+      <Dialog
+        open={modalIsolarOpen}
+        onOpenChange={(open) => {
+          if (isolando || carregandoPreviewIsolar) return
+          setModalIsolarOpen(open)
+          if (!open) {
+            setPassoIsolarData("filtro")
+            setPreviewIsolar([])
+          }
+        }}
+      >
+        <DialogContent
+          className={cn(
+            "rounded-xl",
+            modoIsolar === "data" && passoIsolarData === "preview" ? "sm:max-w-2xl" : "sm:max-w-lg"
+          )}
+        >
           <DialogHeader>
             <DialogTitle>
               {modoIsolar === "layout"
                 ? "Isolar por planilha"
                 : modoIsolar === "data"
-                  ? "Isolar por data de entrada"
+                  ? passoIsolarData === "preview"
+                    ? "Confirmar isolamento por data"
+                    : "Isolar por data de entrada"
                   : "Isolar selecionados"}
             </DialogTitle>
             <DialogDescription>
-              Quem for isolado sai da geração em lote até ser liberado ou ter o boleto gerado.
+              {modoIsolar === "data" && passoIsolarData === "preview"
+                ? "Confira quem entrou no filtro. Só depois disso as pessoas saem da geração em lote."
+                : "Quem for isolado sai da geração em lote até ser liberado ou ter o boleto gerado."}
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-3">
+          <div className="relative space-y-3">
+            {(isolando || carregandoPreviewIsolar) && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-lg bg-white/85 backdrop-blur-[1px]">
+                <Loader2 className="h-7 w-7 animate-spin text-slate-700" />
+                <p className="text-sm font-semibold text-slate-800">
+                  {carregandoPreviewIsolar ? "Buscando pessoas do período…" : "Isolando da geração…"}
+                </p>
+                <p className="text-xs text-slate-500 px-6 text-center">
+                  {carregandoPreviewIsolar
+                    ? "Lendo as vidas do grupo e aplicando o filtro de data de entrada."
+                    : "Gravando o isolamento. Em grupos grandes isso pode levar alguns segundos."}
+                </p>
+              </div>
+            )}
             <div>
               <Label className="text-sm">Motivo (opcional)</Label>
               <Input
@@ -2564,6 +2659,7 @@ function FaturaGerarPageContent() {
                 onChange={(e) => setMotivoIsolar(e.target.value)}
                 placeholder="Ex.: revisar valor, aguardar matrícula"
                 className="mt-1.5 h-10"
+                disabled={isolando || carregandoPreviewIsolar}
               />
             </div>
             {modoIsolar === "layout" && (
@@ -2584,57 +2680,184 @@ function FaturaGerarPageContent() {
                 )}
               </div>
             )}
-            {modoIsolar === "data" && (
+            {modoIsolar === "data" && passoIsolarData === "filtro" && (
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <Label className="text-sm">Entraram a partir de</Label>
-                  <Input type="date" value={dataEntradaDe} onChange={(e) => setDataEntradaDe(e.target.value)} className="mt-1.5 h-10" />
+                  <Input
+                    type="date"
+                    value={dataEntradaDe}
+                    onChange={(e) => {
+                      setDataEntradaDe(e.target.value)
+                      setPassoIsolarData("filtro")
+                      setPreviewIsolar([])
+                    }}
+                    className="mt-1.5 h-10"
+                  />
                 </div>
                 <div>
                   <Label className="text-sm">Até</Label>
-                  <Input type="date" value={dataEntradaAte} onChange={(e) => setDataEntradaAte(e.target.value)} className="mt-1.5 h-10" />
+                  <Input
+                    type="date"
+                    value={dataEntradaAte}
+                    onChange={(e) => {
+                      setDataEntradaAte(e.target.value)
+                      setPassoIsolarData("filtro")
+                      setPreviewIsolar([])
+                    }}
+                    className="mt-1.5 h-10"
+                  />
                 </div>
+              </div>
+            )}
+            {modoIsolar === "data" && passoIsolarData === "preview" && (
+              <div className="space-y-2">
+                <p className="text-sm text-slate-700">
+                  {previewIsolar.length === 0
+                    ? "Nenhuma pessoa encontrada nesse filtro."
+                    : `${previewIsolar.length} titular(es) serão isolados. Deseja continuar?`}
+                </p>
+                {(dataEntradaDe || dataEntradaAte) && (
+                  <p className="text-xs text-slate-500">
+                    Período: {dataEntradaDe ? formatarData(dataEntradaDe) : "sem início"} até{" "}
+                    {dataEntradaAte ? formatarData(dataEntradaAte) : "sem fim"}
+                  </p>
+                )}
+                {previewIsolar.length > 0 && (
+                  <div className="max-h-64 overflow-auto rounded-md border border-slate-200">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Nome</TableHead>
+                          <TableHead>CPF</TableHead>
+                          <TableHead>Entrada</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {previewIsolar.map((p) => (
+                          <TableRow key={p.vida_id || `${p.nome}-${p.cpf}`}>
+                            <TableCell className="font-medium">
+                              {p.nome}
+                              {p.ja_isolado ? (
+                                <span className="ml-2 text-[11px] font-normal text-amber-700">já isolado</span>
+                              ) : null}
+                            </TableCell>
+                            <TableCell className="tabular-nums text-slate-600">
+                              {p.cpf.length === 11
+                                ? p.cpf.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, "$1.$2.$3-$4")
+                                : p.cpf || "—"}
+                            </TableCell>
+                            <TableCell className="text-slate-600">
+                              {p.data_entrada ? formatarData(p.data_entrada) : "—"}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
               </div>
             )}
             {modoIsolar === "selecionados" && (
               <p className="text-sm text-slate-600">{selecionadosParaLote.length} titular(es) serão isolados.</p>
             )}
-            <div className="flex flex-col gap-2 text-sm">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <Checkbox checked={criterioSemValor} onCheckedChange={(v) => setCriterioSemValor(v === true)} />
-                Incluir também titulares sem valor mensal
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <Checkbox checked={criterioSemCpf} onCheckedChange={(v) => setCriterioSemCpf(v === true)} />
-                Incluir também titulares sem CPF
-              </label>
-            </div>
+            {(modoIsolar !== "data" || passoIsolarData === "filtro") && (
+              <div className="flex flex-col gap-2 text-sm">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Checkbox
+                    checked={criterioSemValor}
+                    onCheckedChange={(v) => {
+                      setCriterioSemValor(v === true)
+                      setPassoIsolarData("filtro")
+                      setPreviewIsolar([])
+                    }}
+                  />
+                  Incluir também titulares sem valor mensal
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Checkbox
+                    checked={criterioSemCpf}
+                    onCheckedChange={(v) => {
+                      setCriterioSemCpf(v === true)
+                      setPassoIsolarData("filtro")
+                      setPreviewIsolar([])
+                    }}
+                  />
+                  Incluir também titulares sem CPF
+                </label>
+              </div>
+            )}
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setModalIsolarOpen(false)} disabled={isolando}>
-              Cancelar
-            </Button>
-            <Button
-              disabled={isolando}
-              className="bg-amber-700 hover:bg-amber-800"
-              onClick={() => {
-                const extras = [
-                  ...(criterioSemValor ? ["sem_valor"] : []),
-                  ...(criterioSemCpf ? ["sem_cpf"] : []),
-                ]
-                void enviarIsolamento({
-                  acao: "isolar",
-                  origem: modoIsolar === "layout" ? "layout" : modoIsolar === "data" ? "data_entrada" : "manual",
-                  motivo: motivoIsolar,
-                  cliente_ids: modoIsolar === "selecionados" ? selecionadosParaLote.map((c) => c.cliente_administradora_id) : [],
-                  linhas_layout: modoIsolar === "layout" ? linhasLayout : [],
-                  criterio_data: modoIsolar === "data" ? { de: dataEntradaDe || undefined, ate: dataEntradaAte || undefined } : undefined,
-                  criterios_extras: extras,
-                })
-              }}
-            >
-              {isolando ? "Isolando…" : "Isolar da geração"}
-            </Button>
+          <DialogFooter className="gap-2 sm:gap-2">
+            {modoIsolar === "data" && passoIsolarData === "preview" ? (
+              <>
+                <Button
+                  variant="outline"
+                  onClick={() => setPassoIsolarData("filtro")}
+                  disabled={isolando || carregandoPreviewIsolar}
+                >
+                  Voltar
+                </Button>
+                <Button
+                  disabled={isolando || carregandoPreviewIsolar || previewIsolar.length === 0}
+                  className="bg-amber-700 hover:bg-amber-800"
+                  onClick={() => void enviarIsolamento({ acao: "isolar", ...payloadIsolamentoAtual() })}
+                >
+                  {isolando ? (
+                    <>
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                      Isolando {previewIsolar.length}…
+                    </>
+                  ) : (
+                    `Isolar ${previewIsolar.length} pessoa(s)`
+                  )}
+                </Button>
+              </>
+            ) : modoIsolar === "data" ? (
+              <>
+                <Button
+                  variant="outline"
+                  onClick={() => setModalIsolarOpen(false)}
+                  disabled={isolando || carregandoPreviewIsolar}
+                >
+                  Cancelar
+                </Button>
+                <Button
+                  disabled={isolando || carregandoPreviewIsolar}
+                  className="bg-[#0F172A] hover:bg-[#1E293B]"
+                  onClick={() => void carregarPreviewIsolarData()}
+                >
+                  {carregandoPreviewIsolar ? (
+                    <>
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                      Carregando…
+                    </>
+                  ) : (
+                    "Avançar"
+                  )}
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button variant="outline" onClick={() => setModalIsolarOpen(false)} disabled={isolando}>
+                  Cancelar
+                </Button>
+                <Button
+                  disabled={isolando}
+                  className="bg-amber-700 hover:bg-amber-800"
+                  onClick={() => void enviarIsolamento({ acao: "isolar", ...payloadIsolamentoAtual() })}
+                >
+                  {isolando ? (
+                    <>
+                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                      Isolando…
+                    </>
+                  ) : (
+                    "Isolar da geração"
+                  )}
+                </Button>
+              </>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>
