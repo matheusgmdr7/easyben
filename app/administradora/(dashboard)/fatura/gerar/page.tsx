@@ -298,8 +298,8 @@ function FaturaGerarPageContent() {
     }
   }
 
-  async function carregarClientesDoGrupo(grupoId: string, options?: { silent?: boolean }) {
-    if (!administradoraId) return
+  async function carregarClientesDoGrupo(grupoId: string, options?: { silent?: boolean }): Promise<ClienteFatura[] | null> {
+    if (!administradoraId) return null
     try {
       setLoadingClientes(true)
       setErroCarregarClientes(null)
@@ -308,13 +308,16 @@ function FaturaGerarPageContent() {
       )
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error((data as { error?: string })?.error || "Erro ao carregar clientes do grupo")
-      setClientes(Array.isArray(data) ? data : [])
+      const lista = Array.isArray(data) ? (data as ClienteFatura[]) : []
+      setClientes(lista)
+      return lista
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Erro ao carregar clientes do grupo"
       setErroCarregarClientes(msg)
       if (!options?.silent) {
         toast.error(msg)
       }
+      return null
     } finally {
       setLoadingClientes(false)
     }
@@ -980,8 +983,56 @@ function FaturaGerarPageContent() {
     })
   }
 
+  function idsAlvoDoPayloadIsolamento(payload: Record<string, unknown>): string[] {
+    const fromPayload = Array.isArray(payload.cliente_ids)
+      ? (payload.cliente_ids as unknown[]).map((x) => String(x || "").trim()).filter(Boolean)
+      : []
+    if (fromPayload.length) return fromPayload
+    return previewIsolar.map((p) => String(p.cliente_administradora_id || "").trim()).filter(Boolean)
+  }
+
+  function marcarIsolamentoLocal(ids: string[], isolado: boolean) {
+    if (!ids.length) return
+    const set = new Set(ids)
+    setClientes((prev) =>
+      prev.map((c) => {
+        if (!set.has(c.cliente_administradora_id) && !set.has(c.id)) return c
+        return {
+          ...c,
+          isolado_faturamento: isolado,
+          isolamento_motivo: isolado ? motivoIsolar || c.isolamento_motivo || "Isolado para revisão" : null,
+        }
+      })
+    )
+  }
+
+  function isolamentoConfirmadoNaLista(lista: ClienteFatura[], ids: string[], isolado: boolean): boolean {
+    if (!ids.length) return false
+    const set = new Set(ids)
+    return lista.some(
+      (c) => (set.has(c.cliente_administradora_id) || set.has(c.id)) && Boolean(c.isolado_faturamento) === isolado
+    )
+  }
+
+  function concluirIsolamentoOk(acao: string, afetados: number, naoEncontrados: number) {
+    if (acao === "liberar") {
+      toast.success(`${afetados} vida(s) liberada(s) para a geração de faturas.`)
+    } else {
+      toast.success(`${afetados} vida(s) isolada(s) da geração.`)
+      if (naoEncontrados > 0) toast.info(`${naoEncontrados} linha(s) da planilha não encontradas no grupo.`)
+    }
+    setModalIsolarOpen(false)
+    setLinhasLayout([])
+    setArquivoLayoutNome("")
+    setPassoIsolarData("filtro")
+    setPreviewIsolar([])
+  }
+
   async function enviarIsolamento(payload: Record<string, unknown>) {
     if (!administradoraId || !grupoSelecionado) return
+    const acao = String(payload.acao || "isolar").toLowerCase() === "liberar" ? "liberar" : "isolar"
+    const idsAlvo = idsAlvoDoPayloadIsolamento(payload)
+    const isoladoEsperado = acao !== "liberar"
     setIsolando(true)
     try {
       const res = await fetch("/api/administradora/fatura/isolamento", {
@@ -999,17 +1050,16 @@ function FaturaGerarPageContent() {
       const nao = Array.isArray((data as { nao_encontrados?: unknown[] }).nao_encontrados)
         ? (data as { nao_encontrados: unknown[] }).nao_encontrados.length
         : 0
-      if ((data as { acao?: string }).acao === "liberar") {
-        toast.success(`${afetados} vida(s) liberada(s) para a geração de faturas.`)
-      } else {
-        toast.success(`${afetados} vida(s) isolada(s) da geração.`)
-        if (nao > 0) toast.info(`${nao} linha(s) da planilha não encontradas no grupo.`)
-      }
-      setModalIsolarOpen(false)
-      setLinhasLayout([])
-      setArquivoLayoutNome("")
-      await carregarClientesDoGrupo(grupoSelecionado.id, { silent: true })
+      marcarIsolamentoLocal(idsAlvo, isoladoEsperado)
+      concluirIsolamentoOk(acao, afetados, nao)
+      void carregarClientesDoGrupo(grupoSelecionado.id, { silent: true })
     } catch (e: unknown) {
+      const lista = await carregarClientesDoGrupo(grupoSelecionado.id, { silent: true })
+      if (lista && isolamentoConfirmadoNaLista(lista, idsAlvo, isoladoEsperado)) {
+        marcarIsolamentoLocal(idsAlvo, isoladoEsperado)
+        concluirIsolamentoOk(acao, idsAlvo.length, 0)
+        return
+      }
       toast.error(e instanceof Error ? e.message : "Erro no isolamento")
     } finally {
       setIsolando(false)

@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
+
+export const maxDuration = 120
 import {
   carregarVidasGrupoParaIsolamento,
   casarLayoutComVidas,
@@ -123,7 +125,6 @@ export async function POST(request: NextRequest) {
       success: true,
       acao,
       vidas_afetadas: atualizados,
-      titulares,
       encontrados_layout: encontradosLayout,
       nao_encontrados: naoEncontrados,
     })

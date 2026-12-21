@@ -175,17 +175,24 @@ export async function gravarIsolamentoNasVidas(params: {
 }): Promise<number> {
   const ids = Array.from(new Set(params.vidaIds.map((id) => String(id || "").trim()).filter(Boolean)))
   let atualizados = 0
+  const paralelo = 12
   for (const chunk of chunkArray(ids, CHUNK)) {
     const { data } = await supabaseAdmin
       .from("vidas_importadas")
       .select("id, dados_adicionais")
       .in("id", chunk)
-    for (const row of data || []) {
-      const id = String((row as { id?: string }).id || "")
-      if (!id) continue
-      const novo = mesclarIsolamento((row as { dados_adicionais?: unknown }).dados_adicionais, params.isolamento)
-      const { error } = await supabaseAdmin.from("vidas_importadas").update({ dados_adicionais: novo }).eq("id", id)
-      if (!error) atualizados += 1
+    const rows = (data || []) as Array<{ id?: string; dados_adicionais?: unknown }>
+    for (const lote of chunkArray(rows, paralelo)) {
+      const resultados = await Promise.all(
+        lote.map(async (row) => {
+          const id = String(row.id || "")
+          if (!id) return 0
+          const novo = mesclarIsolamento(row.dados_adicionais, params.isolamento)
+          const { error } = await supabaseAdmin.from("vidas_importadas").update({ dados_adicionais: novo }).eq("id", id)
+          return error ? 0 : 1
+        })
+      )
+      atualizados += resultados.reduce((a, b) => a + b, 0)
     }
   }
   return atualizados
