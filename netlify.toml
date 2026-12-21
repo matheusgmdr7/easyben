@@ -8,6 +8,8 @@
   NPM_VERSION = "9"
   NEXT_TELEMETRY_DISABLED = "1"
   NODE_OPTIONS = "--max-old-space-size=4096"
+  # O image novo (noble) escolhe pnpm se existir pnpm-lock.yaml e quebra o install.
+  NETLIFY_USE_PNPM = "false"
 
 [[plugins]]
   package = "@netlify/plugin-nextjs"
