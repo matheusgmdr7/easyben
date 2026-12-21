@@ -4,6 +4,7 @@ export const ASAAS_TO_INTERNO: Record<string, string> = {
   RECEIVED: "paga",
   CONFIRMED: "paga",
   RECEIVED_IN_CASH: "paga",
+  ANTICIPATED: "paga",
   OVERDUE: "atrasada",
   REFUNDED: "cancelada",
   REFUND_REQUESTED: "cancelada",
@@ -103,7 +104,7 @@ const STATUS_BRUTOS_POR_CANONICO: Record<string, readonly string[]> = {
     "REFUNDED",
     "DELETED",
   ],
-  paga: ["paga", "pago", "paid", "RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH", "DUNNING_RECEIVED"],
+  paga: ["paga", "pago", "paid", "RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH", "DUNNING_RECEIVED", "ANTICIPATED"],
 }
 
 /**

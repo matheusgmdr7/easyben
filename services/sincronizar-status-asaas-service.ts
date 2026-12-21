@@ -1,11 +1,22 @@
 import { supabaseAdmin } from "@/lib/supabase-admin"
 import { faturaPertenceAFinanceira } from "@/lib/fatura-filtro-financeira"
 import {
+  expandirStatusParaConsultaDb,
+  faturaEstaPaga,
   faturaStatusEmAberto,
   faturaStatusPareceInconsistente,
   mapearStatusAsaas,
   normalizarStatusFatura,
 } from "@/lib/fatura-status"
+
+const STATUS_ABERTOS_DB =
+  expandirStatusParaConsultaDb(["pendente", "atrasada", "vencida"]) || [
+    "pendente",
+    "atrasada",
+    "vencida",
+  ]
+
+const STATUS_PAGOS_ASAAS = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH", "DUNNING_RECEIVED", "ANTICIPATED"]
 
 /** Lote pequeno para caber no maxDuration (Netlify/Vercel ~26–60s) por requisição. */
 export const LIMITE_FATURAS_POR_EXECUCAO = 20
@@ -379,7 +390,7 @@ function montarQueryFaturasSync(
   } else if (filtros.escopo === "abertas") {
     // .or() do PostgREST compete com outros filtros: usar filtro embutido
     q = q
-      .in("status", ["pendente", "atrasada", "vencida"])
+      .in("status", STATUS_ABERTOS_DB)
       .not("asaas_charge_id", "is", null)
       .order("vencimento", { ascending: true })
   } else {
@@ -459,7 +470,7 @@ async function buscarFaturasPaginadas(
       .is("asaas_charge_id", null)
       .not("gateway_id", "is", null)
     if (filtros.escopo === "abertas") {
-      qGate = qGate.in("status", ["pendente", "atrasada", "vencida"])
+      qGate = qGate.in("status", STATUS_ABERTOS_DB)
     }
     if (filtros.periodo) {
       const { inicio, fimExclusivo } = limitesVencimentoPeriodo(filtros.periodo)
@@ -525,7 +536,8 @@ async function buscarFaturasComCobranca(
     if (podeFiltrarPorFinanceira) {
       lista = lista.filter((r) =>
         faturaPertenceAFinanceira(r.financeira_id, r.gateway_nome, financeiraId, nomeFinanceiraSync, {
-          tratarGatewayVazioComoMatch: false,
+          // Sem gateway_nome/financeira_id ainda precisa ir à gateway da conta selecionada.
+          tratarGatewayVazioComoMatch: true,
         })
       )
     } else {
@@ -541,7 +553,7 @@ async function buscarFaturasComCobranca(
       .from("faturas")
       .select(SELECT_FATURA_SYNC)
       .eq("administradora_id", administradoraId)
-      .in("status", ["pendente", "atrasada", "vencida"])
+      .in("status", STATUS_ABERTOS_DB)
       .not("numero_fatura", "is", null)
       .is("asaas_charge_id", null)
       .is("gateway_id", null)
@@ -549,7 +561,7 @@ async function buscarFaturasComCobranca(
       const { inicio, fimExclusivo } = limitesVencimentoPeriodo(periodo)
       qSem = qSem.gte("vencimento", inicio).lt("vencimento", fimExclusivo)
     }
-    const { data: semCharge } = await qSem.limit(200)
+    const { data: semCharge } = await qSem.limit(800)
 
     if (Array.isArray(semCharge) && semCharge.length > 0) {
       const ids = new Set(lista.map((f) => String(f.id)))
@@ -566,6 +578,157 @@ async function buscarFaturasComCobranca(
   return lista
 }
 
+function isAbortError(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false
+  const name = String((e as { name?: string }).name || "")
+  const msg = String((e as { message?: string }).message || "")
+  return name === "AbortError" || /aborted|timeout|timed out/i.test(msg)
+}
+
+function diaAnteriorIso(fimExclusivo: string): string {
+  const [y, m, d] = fimExclusivo.split("-").map(Number)
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1))
+  dt.setUTCDate(dt.getUTCDate() - 1)
+  return dt.toISOString().slice(0, 10)
+}
+
+async function fetchAsaasJson(
+  url: string,
+  apiKey: string,
+  timeoutMs: number
+): Promise<{ ok: boolean; status: number; json: Record<string, unknown> | null; abortou: boolean }> {
+  for (let tentativa = 0; tentativa < 2; tentativa++) {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const response = await fetch(url, {
+        headers: {
+          access_token: apiKey,
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+      })
+      const json = (await response.json().catch(() => null)) as Record<string, unknown> | null
+      return { ok: response.ok, status: response.status, json, abortou: false }
+    } catch (e) {
+      if (isAbortError(e) && tentativa === 0) continue
+      if (isAbortError(e)) return { ok: false, status: 0, json: null, abortou: true }
+      throw e
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+  return { ok: false, status: 0, json: null, abortou: true }
+}
+
+/** Puxa do Asaas o que a gateway já deu como pago no período — fonte da verdade, não a fila local. */
+async function listarCobrancasPagasAsaas(
+  configs: ConfigAsaas[],
+  periodo: PeriodoSyncAsaas | null,
+  erros: string[]
+): Promise<Record<string, unknown>[]> {
+  const porId = new Map<string, Record<string, unknown>>()
+  let inicio: string
+  let fim: string
+  if (periodo) {
+    const lim = limitesVencimentoPeriodo(periodo)
+    inicio = lim.inicio
+    fim = diaAnteriorIso(lim.fimExclusivo)
+  } else {
+    const hoje = new Date()
+    fim = hoje.toISOString().slice(0, 10)
+    const de = new Date(Date.UTC(hoje.getUTCFullYear(), hoje.getUTCMonth() - 11, 1))
+    inicio = de.toISOString().slice(0, 10)
+  }
+
+  const consultas: string[] = []
+  for (const st of STATUS_PAGOS_ASAAS) {
+    consultas.push(`status=${encodeURIComponent(st)}&dueDate[ge]=${inicio}&dueDate[le]=${fim}`)
+  }
+  consultas.push(`status=RECEIVED&paymentDate[ge]=${inicio}&paymentDate[le]=${fim}`)
+  consultas.push(`status=CONFIRMED&paymentDate[ge]=${inicio}&paymentDate[le]=${fim}`)
+
+  for (const conf of configs) {
+    const key = String(conf.api_key || "").trim()
+    if (!key) continue
+    const baseUrl =
+      conf.ambiente === "sandbox" ? "https://sandbox.asaas.com/api/v3" : "https://api.asaas.com/v3"
+    for (const qs of consultas) {
+      let offset = 0
+      for (let page = 0; page < 5; page++) {
+        const url = `${baseUrl}/payments?${qs}&offset=${offset}&limit=100`
+        const r = await fetchAsaasJson(url, key, 12000)
+        if (r.abortou) {
+          erros.push(`Aviso: timeout ao listar pagas no Asaas (${conf.nome || "conta"}).`)
+          break
+        }
+        if (r.status === 401 || r.status === 403) break
+        if (!r.ok) break
+        const data = Array.isArray(r.json?.data) ? (r.json!.data as Record<string, unknown>[]) : []
+        for (const cob of data) {
+          const id = String(cob.id || "").trim()
+          if (id) porId.set(id, cob)
+        }
+        const hasMore = Boolean(r.json?.hasMore) && data.length > 0
+        if (!hasMore) break
+        offset += data.length
+      }
+    }
+  }
+  return Array.from(porId.values())
+}
+
+async function buscarFaturasLocaisPorCobrancasPagas(
+  administradoraId: string,
+  cobrancas: Record<string, unknown>[]
+): Promise<FaturaSyncRow[]> {
+  if (cobrancas.length === 0) return []
+  const ids: string[] = []
+  const numeros: string[] = []
+  for (const cob of cobrancas) {
+    for (const id of obterChargeIds(String(cob.id || ""))) ids.push(id)
+    const n = String(cob.invoiceNumber || "").trim()
+    if (n) numeros.push(n)
+  }
+  const idUnicos = Array.from(new Set(ids)).slice(0, 400)
+  const numUnicos = Array.from(new Set(numeros)).slice(0, 200)
+  const porId = new Map<string, FaturaSyncRow>()
+
+  for (const lote of chunkArrayLocal(idUnicos, 80)) {
+    const { data: porCharge } = await supabaseAdmin
+      .from("faturas")
+      .select(SELECT_FATURA_SYNC)
+      .eq("administradora_id", administradoraId)
+      .in("asaas_charge_id", lote)
+    for (const row of (porCharge || []) as FaturaSyncRow[]) porId.set(String(row.id), row)
+    const { data: porGateway } = await supabaseAdmin
+      .from("faturas")
+      .select(SELECT_FATURA_SYNC)
+      .eq("administradora_id", administradoraId)
+      .in("gateway_id", lote)
+    for (const row of (porGateway || []) as FaturaSyncRow[]) porId.set(String(row.id), row)
+  }
+
+  for (const lote of chunkArrayLocal(numUnicos, 80)) {
+    const { data: porNumero } = await supabaseAdmin
+      .from("faturas")
+      .select(SELECT_FATURA_SYNC)
+      .eq("administradora_id", administradoraId)
+      .in("numero_fatura", lote)
+    for (const row of (porNumero || []) as FaturaSyncRow[]) {
+      if (!faturaEstaPaga(row.status, row.pagamento_data)) porId.set(String(row.id), row)
+    }
+  }
+
+  return Array.from(porId.values()).filter((f) => !faturaEstaPaga(f.status, f.pagamento_data))
+}
+
+function chunkArrayLocal<T>(arr: T[], size: number): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size))
+  return out
+}
+
 function invoiceNumberBate(a: unknown, b: unknown): boolean {
   const na = String(a || "").trim()
   const nb = String(b || "").trim()
@@ -574,6 +737,27 @@ function invoiceNumberBate(a: unknown, b: unknown): boolean {
   const da = na.replace(/\D/g, "")
   const db = nb.replace(/\D/g, "")
   return Boolean(da && db && da === db)
+}
+
+async function buscarChargePorInvoiceNumber(
+  configs: Array<{ api_key: string; ambiente: string }>,
+  numeroFatura: string
+): Promise<Record<string, unknown> | null> {
+  const numero = String(numeroFatura || "").trim()
+  if (!numero) return null
+  for (const conf of configs) {
+    const key = String(conf.api_key || "").trim()
+    if (!key) continue
+    const baseUrl =
+      conf.ambiente === "sandbox" ? "https://sandbox.asaas.com/api/v3" : "https://api.asaas.com/v3"
+    const url = `${baseUrl}/payments?invoiceNumber=${encodeURIComponent(numero)}&limit=10`
+    const r = await fetchAsaasJson(url, key, 12000)
+    if (r.abortou || r.status === 401 || r.status === 403 || !r.ok) continue
+    const data = Array.isArray(r.json?.data) ? (r.json!.data as Record<string, unknown>[]) : []
+    const match = data.find((c) => invoiceNumberBate(c.invoiceNumber, numero) || invoiceNumberBate(c.id, numero))
+    if (match) return match
+  }
+  return null
 }
 
 async function buscarChargePorNumeroNoCliente(
@@ -595,27 +779,19 @@ async function buscarChargePorNumeroNoCliente(
   if (!customerId) return null
 
   for (const conf of configs) {
+    const key = String(conf.api_key || "").trim()
+    if (!key) continue
     const baseUrl =
       conf.ambiente === "sandbox" ? "https://sandbox.asaas.com/api/v3" : "https://api.asaas.com/v3"
     let offset = 0
     for (let page = 0; page < 5; page++) {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 8000)
       const url = `${baseUrl}/payments?customer=${encodeURIComponent(customerId)}&offset=${offset}&limit=100`
-      const response = await fetch(url, {
-        headers: {
-          access_token: conf.api_key,
-          "Content-Type": "application/json",
-        },
-        signal: controller.signal,
-      }).finally(() => clearTimeout(timeout))
-
-      if (!response.ok) break
-      const json = (await response.json()) as { data?: Array<Record<string, unknown>>; hasMore?: boolean }
-      const data = Array.isArray(json.data) ? json.data : []
+      const r = await fetchAsaasJson(url, key, 12000)
+      if (r.abortou || !r.ok) break
+      const data = Array.isArray(r.json?.data) ? (r.json!.data as Record<string, unknown>[]) : []
       const match = data.find((c) => invoiceNumberBate(c.invoiceNumber, numero) || invoiceNumberBate(c.id, numero))
       if (match) return match
-      if (!json.hasMore || data.length === 0) break
+      if (!r.json?.hasMore || data.length === 0) break
       offset += data.length
     }
   }
@@ -626,9 +802,10 @@ async function buscarChargeNoAsaas(
   configs: Array<{ api_key: string; ambiente: string; id?: string; nome?: string }>,
   idsCandidatos: string[],
   financeiraIdFatura?: string | null
-): Promise<{ charge: Record<string, unknown> | null; ultimoStatusHttp: number | null }> {
+): Promise<{ charge: Record<string, unknown> | null; ultimoStatusHttp: number | null; abortou: boolean }> {
   let charge: Record<string, unknown> | null = null
   let ultimoStatusHttp: number | null = null
+  let abortou = false
   const ordenadas = ordenarConfigsPorFinanceiraFatura(configs, financeiraIdFatura)
   const keysInvalidas = new Set<string>()
 
@@ -639,30 +816,26 @@ async function buscarChargeNoAsaas(
       conf.ambiente === "sandbox" ? "https://sandbox.asaas.com/api/v3" : "https://api.asaas.com/v3"
 
     for (const id of idsCandidatos) {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 5000)
-      const response = await fetch(`${baseUrl}/payments/${id}`, {
-        headers: {
-          access_token: key,
-          "Content-Type": "application/json",
-        },
-        signal: controller.signal,
-      }).finally(() => clearTimeout(timeout))
-
-      ultimoStatusHttp = response.status
-      if (response.status === 401 || response.status === 403) {
+      const r = await fetchAsaasJson(`${baseUrl}/payments/${encodeURIComponent(id)}`, key, 12000)
+      ultimoStatusHttp = r.status
+      if (r.abortou) {
+        abortou = true
+        continue
+      }
+      if (r.status === 401 || r.status === 403) {
         keysInvalidas.add(key)
         break
       }
-      if (response.ok) {
-        charge = (await response.json()) as Record<string, unknown>
+      if (r.ok && r.json) {
+        charge = r.json
+        abortou = false
         break
       }
     }
     if (charge) break
   }
 
-  return { charge, ultimoStatusHttp }
+  return { charge, ultimoStatusHttp, abortou }
 }
 
 export async function sincronizarStatusFaturasComAsaas(opcoes: {
@@ -748,6 +921,12 @@ export async function sincronizarStatusFaturasComAsaas(opcoes: {
   } else {
     nomeFinanceiraSync = String(configsBusca[0]?.nome || nomeFinanceiraSync).trim() || nomeFinanceiraSync
   }
+  let configsDaFinanceira = configsBusca
+  if (financeiraId) {
+    const daFin = configsBusca.filter((c) => String(c.id || "") === financeiraId)
+    if (daFin.length > 0) configsDaFinanceira = daFin
+  }
+
   const todas = await buscarFaturasComCobranca(
     administradoraId,
     financeiraId,
@@ -755,6 +934,38 @@ export async function sincronizarStatusFaturasComAsaas(opcoes: {
     resultado.erros,
     { numeroFatura: numeroFaturaFiltro, faturaId: faturaIdFiltro, modo, periodo }
   )
+
+  const cobrancasPagasPorId = new Map<string, Record<string, unknown>>()
+  if (!alvoPontual) {
+    try {
+      const pagasGateway = await listarCobrancasPagasAsaas(configsDaFinanceira, periodo, resultado.erros)
+      for (const cob of pagasGateway) {
+        for (const id of obterChargeIds(String(cob.id || ""))) cobrancasPagasPorId.set(id, cob)
+      }
+      const locaisDasPagas = await buscarFaturasLocaisPorCobrancasPagas(administradoraId, pagasGateway)
+      const idsFila = new Set(todas.map((f) => String(f.id)))
+      for (const row of locaisDasPagas) {
+        if (financeiraId) {
+          const ok = faturaPertenceAFinanceira(
+            row.financeira_id,
+            row.gateway_nome,
+            financeiraId,
+            nomeFinanceiraSync,
+            { tratarGatewayVazioComoMatch: true }
+          )
+          if (!ok) continue
+        }
+        if (!idsFila.has(String(row.id))) {
+          todas.unshift(row)
+          idsFila.add(String(row.id))
+        }
+      }
+    } catch (e) {
+      resultado.erros.push(
+        `Aviso: não foi possível listar pagas na gateway (${e instanceof Error ? e.message : "erro"}). Seguindo pela fila local.`
+      )
+    }
+  }
 
   if (alvoPontual && todas.length === 0) {
     throw new Error(
@@ -800,6 +1011,15 @@ export async function sincronizarStatusFaturasComAsaas(opcoes: {
       let ultimoStatusHttp: number | null = null
 
       if (idBase) {
+        for (const cid of obterChargeIds(idBase)) {
+          const cached = cobrancasPagasPorId.get(cid)
+          if (cached) {
+            charge = cached
+            break
+          }
+        }
+      }
+      if (!charge && idBase) {
         const busca = await buscarChargeNoAsaas(
           configsBusca,
           obterChargeIds(idBase),
@@ -807,14 +1027,19 @@ export async function sincronizarStatusFaturasComAsaas(opcoes: {
         )
         charge = busca.charge
         ultimoStatusHttp = busca.ultimoStatusHttp
+        if (busca.abortou && !charge) {
+          throw new Error(
+            `Timeout ao consultar cobrança ${idBase} no Asaas — o lote será retentado.`
+          )
+        }
       }
 
-      // Sem charge id, charge não achado, ou sync pontual: tenta pelo número Asaas + customer do cliente
-      if (!charge) {
-        const numero = String(fatura.numero_fatura || "").trim()
-        if (numero && caIdFatura) {
-          charge = await buscarChargePorNumeroNoCliente(configsBusca, caIdFatura, numero)
-        }
+      const numero = String(fatura.numero_fatura || "").trim()
+      if (!charge && numero) {
+        charge = await buscarChargePorInvoiceNumber(configsBusca, numero)
+      }
+      if (!charge && numero && caIdFatura) {
+        charge = await buscarChargePorNumeroNoCliente(configsBusca, caIdFatura, numero)
       }
 
       if (alvoPontual) {
@@ -933,6 +1158,9 @@ export async function sincronizarStatusFaturasComAsaas(opcoes: {
       await new Promise((resolve) => setTimeout(resolve, 5))
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
+      if (/timeout ao consultar cobrança/i.test(msg) || isAbortError(error)) {
+        throw error
+      }
       resultado.erros.push(`Erro ao processar fatura ${fatura.id}: ${msg}`)
     }
   }

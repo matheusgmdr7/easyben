@@ -6,7 +6,7 @@ import {
   type PeriodoSyncAsaas,
 } from "@/services/sincronizar-status-asaas-service"
 
-export const maxDuration = 60
+export const maxDuration = 90
 
 /**
  * Sincroniza status das faturas com o Asaas.
