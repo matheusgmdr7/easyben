@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect, useMemo, useRef, Suspense } from "react"
+import { useState, useEffect, useMemo, useRef, useCallback, useTransition, Suspense } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import { getAdministradoraLogada } from "@/services/auth-administradoras-service"
 import { GruposBeneficiariosService, type GrupoBeneficiarios } from "@/services/grupos-beneficiarios-service"
@@ -33,6 +33,12 @@ import {
 } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
 import { Checkbox } from "@/components/ui/checkbox"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Progress } from "@/components/ui/progress"
 import {
@@ -56,6 +62,7 @@ import {
   Upload,
   UserX,
   UserCheck,
+  ChevronDown,
 } from "lucide-react"
 import { formatarMoeda, formatarData, formatarDataHora } from "@/utils/formatters"
 import {
@@ -69,6 +76,7 @@ import {
   mesclarBoletosComCheckpoint,
   type BoletoCheckpoint,
 } from "@/lib/fatura-lote-checkpoint"
+import { cn } from "@/lib/utils"
 
 interface ClienteFatura {
   id: string
@@ -142,6 +150,21 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
   return out
 }
 
+function PainelCarregando({ titulo, detalhe }: { titulo: string; detalhe?: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 py-10 px-4 text-center">
+      <Loader2 className="h-8 w-8 animate-spin text-slate-700" />
+      <p className="text-sm font-semibold text-slate-800">{titulo}</p>
+      {detalhe ? <p className="text-xs text-slate-500 max-w-md leading-relaxed">{detalhe}</p> : null}
+      <div className="w-full max-w-md space-y-2 pt-2">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <div key={i} className="h-10 rounded-md bg-slate-100 animate-pulse" />
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function FaturaGerarPageContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -210,6 +233,9 @@ function FaturaGerarPageContent() {
   const [clientesMinimizado, setClientesMinimizado] = useState(false)
   /** Progresso durante geração em lote (chunks sequenciais). */
   const [listaClientesAba, setListaClientesAba] = useState<"elegiveis" | "isolados">("elegiveis")
+  const [isPendingAba, startTransitionAba] = useTransition()
+  const [abaDestinoPendente, setAbaDestinoPendente] = useState<"elegiveis" | "isolados" | null>(null)
+  const [statusCarregamentoGrupo, setStatusCarregamentoGrupo] = useState<"idle" | "boletos" | "clientes">("idle")
   const [modalIsolarOpen, setModalIsolarOpen] = useState(false)
   const [modoIsolar, setModoIsolar] = useState<"selecionados" | "layout" | "data" | "extras">("selecionados")
   const [motivoIsolar, setMotivoIsolar] = useState("")
@@ -231,6 +257,10 @@ function FaturaGerarPageContent() {
     etapa: number
     totalEtapas: number
   } | null>(null)
+
+  useEffect(() => {
+    if (!isPendingAba) setAbaDestinoPendente(null)
+  }, [isPendingAba])
 
   useEffect(() => {
     const adm = getAdministradoraLogada()
@@ -346,8 +376,14 @@ function FaturaGerarPageContent() {
     setPaginaBoletos(1)
     setPaginaClientes(1)
     setListaClientesAba("elegiveis")
-    await carregarBoletosDoGrupo(grupo.id, { silent: true, mes: mesAtual })
-    await carregarClientesDoGrupo(grupo.id, { silent: true })
+    try {
+      setStatusCarregamentoGrupo("boletos")
+      await carregarBoletosDoGrupo(grupo.id, { silent: true, mes: mesAtual })
+      setStatusCarregamentoGrupo("clientes")
+      await carregarClientesDoGrupo(grupo.id, { silent: true })
+    } finally {
+      setStatusCarregamentoGrupo("idle")
+    }
   }
 
   function abrirModal(cliente: ClienteFatura) {
@@ -666,45 +702,53 @@ function FaturaGerarPageContent() {
     return obterAnoMesCompetenciaParaCliente(c)
   }
 
-  const clienteJaFaturadoNoMesCompetencia = (c: ClienteFatura) => {
-    // Workaround do caso descrito:
-    // alguns boletos gerados com "Dia 10" acabam com vencimento no dia 11.
-    // Isso pode alterar o mês de competência calculado pela regra "hoje.getDate <= dia".
-    // Para não listar clientes como elegíveis novamente, consideramos também a competência
-    // para dia 11 quando o cliente está com dia 10 (ou rascunho equivalente).
-
-    if (modalLoteOpen && vencimentoLote.trim().length >= 10) {
-      const mesRef = mesReferenciaFaturamento(c)
-      return boletosGrupo.some(
-        (b) =>
-          b.cliente_administradora_id === c.cliente_administradora_id &&
-          obterAnoMes(b.data_vencimento) === mesRef
-      )
+  const mesesFaturadosPorCliente = useMemo(() => {
+    const map = new Map<string, Set<string>>()
+    for (const b of boletosGrupo) {
+      const id = String(b.cliente_administradora_id || "")
+      const mes = obterAnoMes(b.data_vencimento)
+      if (!id || !mes) continue
+      let s = map.get(id)
+      if (!s) {
+        s = new Set<string>()
+        map.set(id, s)
+      }
+      s.add(mes)
     }
+    return map
+  }, [boletosGrupo])
 
-    const hoje = new Date()
-    const dia = String(c.dia_vencimento || draftDiaVencimento[c.id] || "")
-      .replace(/\D/g, "")
-      .padStart(2, "0")
-      .slice(-2)
+  const clienteJaFaturadoNoMesCompetencia = useCallback(
+    (c: ClienteFatura) => {
+      const meses = mesesFaturadosPorCliente.get(c.cliente_administradora_id)
+      if (!meses || meses.size === 0) return false
 
-    const calcularMesRefParaDia = (diaNum: number) => {
-      const mesAtual = hoje.getMonth()
-      const mesRef = hoje.getDate() <= diaNum ? mesAtual : mesAtual + 1
-      const data = new Date(hoje.getFullYear(), mesRef, diaNum)
-      const y = data.getFullYear()
-      const m = String(data.getMonth() + 1).padStart(2, "0")
-      return `${y}-${m}`
-    }
+      if (modalLoteOpen && vencimentoLote.trim().length >= 10) {
+        const mesRef = mesReferenciaFaturamento(c)
+        return Boolean(mesRef && meses.has(mesRef))
+      }
 
-    const mesRefs = dia === "10" ? [calcularMesRefParaDia(10), calcularMesRefParaDia(11)] : [mesReferenciaFaturamento(c)]
+      const hoje = new Date()
+      const dia = String(c.dia_vencimento || draftDiaVencimento[c.id] || "")
+        .replace(/\D/g, "")
+        .padStart(2, "0")
+        .slice(-2)
 
-    return boletosGrupo.some(
-      (b) =>
-        b.cliente_administradora_id === c.cliente_administradora_id &&
-        mesRefs.includes(obterAnoMes(b.data_vencimento))
-    )
-  }
+      const calcularMesRefParaDia = (diaNum: number) => {
+        const mesAtual = hoje.getMonth()
+        const mesRef = hoje.getDate() <= diaNum ? mesAtual : mesAtual + 1
+        const data = new Date(hoje.getFullYear(), mesRef, diaNum)
+        const y = data.getFullYear()
+        const m = String(data.getMonth() + 1).padStart(2, "0")
+        return `${y}-${m}`
+      }
+
+      const mesRefs =
+        dia === "10" ? [calcularMesRefParaDia(10), calcularMesRefParaDia(11)] : [mesReferenciaFaturamento(c)]
+      return mesRefs.some((m) => m && meses.has(m))
+    },
+    [mesesFaturadosPorCliente, modalLoteOpen, vencimentoLote, draftDiaVencimento]
+  )
 
   const termoBuscaBoletos = normalizarTexto(buscaBoletos)
 
@@ -798,40 +842,46 @@ function FaturaGerarPageContent() {
     return dia === "01" || dia === "10" ? dia : ""
   }
 
-  const clientesFiltrados = [...clientes]
-    .filter((c) => {
-      if (filtroDiaVencimento !== "todos" && diaVencimentoEfetivo(c) !== filtroDiaVencimento) {
-        return false
-      }
-      if (!termoBuscaClientes) return true
-      const alvo = [
-        c.cliente_nome,
-        c.cliente_email,
-        c.cliente_cpf,
-        c.produto_nome,
-        ...(c.dependentes_nomes || []),
-      ]
-        .map((v) => normalizarTexto(v))
-        .join(" ")
-      return alvo.includes(termoBuscaClientes)
-    })
-    .sort((a, b) => {
-      const fa = clienteJaFaturadoNoMesCompetencia(a)
-      const fb = clienteJaFaturadoNoMesCompetencia(b)
-      if (fa !== fb) return fa ? 1 : -1
-      const da = diaVencimentoEfetivo(a) !== "" ? 0 : 1
-      const db = diaVencimentoEfetivo(b) !== "" ? 0 : 1
-      if (da !== db) return da - db
-      return (a.cliente_nome || "").localeCompare(b.cliente_nome || "", "pt-BR", { sensitivity: "base" })
-    })
+  const clientesFiltrados = useMemo(() => {
+    return [...clientes]
+      .filter((c) => {
+        if (filtroDiaVencimento !== "todos" && diaVencimentoEfetivo(c) !== filtroDiaVencimento) {
+          return false
+        }
+        if (!termoBuscaClientes) return true
+        const alvo = [
+          c.cliente_nome,
+          c.cliente_email,
+          c.cliente_cpf,
+          c.produto_nome,
+          ...(c.dependentes_nomes || []),
+        ]
+          .map((v) => normalizarTexto(v))
+          .join(" ")
+        return alvo.includes(termoBuscaClientes)
+      })
+      .sort((a, b) => {
+        const fa = clienteJaFaturadoNoMesCompetencia(a)
+        const fb = clienteJaFaturadoNoMesCompetencia(b)
+        if (fa !== fb) return fa ? 1 : -1
+        const da = diaVencimentoEfetivo(a) !== "" ? 0 : 1
+        const db = diaVencimentoEfetivo(b) !== "" ? 0 : 1
+        if (da !== db) return da - db
+        return (a.cliente_nome || "").localeCompare(b.cliente_nome || "", "pt-BR", { sensitivity: "base" })
+      })
+  }, [clientes, filtroDiaVencimento, termoBuscaClientes, clienteJaFaturadoNoMesCompetencia, draftDiaVencimento])
 
-  const clientesIsoladosFiltrados = clientesFiltrados.filter(
-    (c) => Boolean(c.isolado_faturamento) && !clienteJaFaturadoNoMesCompetencia(c)
+  const clientesIsoladosFiltrados = useMemo(
+    () =>
+      clientesFiltrados.filter(
+        (c) => Boolean(c.isolado_faturamento) && !clienteJaFaturadoNoMesCompetencia(c)
+      ),
+    [clientesFiltrados, clienteJaFaturadoNoMesCompetencia]
   )
 
-  /** Só titulares ainda sem fatura no mês de competência, fora do isolamento. */
-  const clientesFiltradosElegiveisGerar = clientesFiltrados.filter(
-    (c) => !clienteJaFaturadoNoMesCompetencia(c) && !c.isolado_faturamento
+  const clientesFiltradosElegiveisGerar = useMemo(
+    () => clientesFiltrados.filter((c) => !clienteJaFaturadoNoMesCompetencia(c) && !c.isolado_faturamento),
+    [clientesFiltrados, clienteJaFaturadoNoMesCompetencia]
   )
 
   const clientesDaAba =
@@ -866,11 +916,21 @@ function FaturaGerarPageContent() {
     })
   }
   function selecionarTodosLote() {
-    setSelecionadosLote(
-      new Set(
-        clientesDisponiveisLoteFiltrados.flatMap((c) => [c.id, c.cliente_administradora_id])
-      )
-    )
+    const next = new Set<string>()
+    for (const c of clientesDisponiveisLoteFiltrados) {
+      if (c.id) next.add(c.id)
+      if (c.cliente_administradora_id) next.add(c.cliente_administradora_id)
+    }
+    setSelecionadosLote(next)
+  }
+
+  function trocarAbaClientes(aba: "elegiveis" | "isolados") {
+    setAbaDestinoPendente(aba)
+    startTransitionAba(() => {
+      setListaClientesAba(aba)
+      setPaginaClientes(1)
+      setSelecionadosLote(new Set())
+    })
   }
   function desmarcarTodosLote() {
     setSelecionadosLote(new Set())
@@ -1261,9 +1321,18 @@ function FaturaGerarPageContent() {
                           </span>
                           <span className={`block text-xs mt-1 ${grupoSelecionado?.id === g.id ? "text-slate-600" : "text-gray-500"}`}>
                             {g.total_clientes != null ? `${g.total_clientes} beneficiário(s)` : ""}
+                            {grupoSelecionado?.id === g.id && statusCarregamentoGrupo !== "idle" ? (
+                              <span className="ml-1 text-slate-700">
+                                · {statusCarregamentoGrupo === "boletos" ? "carregando boletos…" : "carregando titulares…"}
+                              </span>
+                            ) : null}
                           </span>
                         </div>
-                        <ChevronRight className={`h-4 w-4 shrink-0 ${grupoSelecionado?.id === g.id ? "text-slate-600" : "text-gray-400"}`} />
+                        {grupoSelecionado?.id === g.id && statusCarregamentoGrupo !== "idle" ? (
+                          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-slate-700" />
+                        ) : (
+                          <ChevronRight className={`h-4 w-4 shrink-0 ${grupoSelecionado?.id === g.id ? "text-slate-600" : "text-gray-400"}`} />
+                        )}
                       </button>
                     ))}
                   </div>
@@ -1320,18 +1389,14 @@ function FaturaGerarPageContent() {
                 </CardHeader>
                 {!boletosMinimizado && <CardContent>
               {loadingBoletos ? (
-                <div className="space-y-3">
-                  <div className="flex items-center gap-2 text-sm text-slate-600">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Carregando histórico de boletos...
-                  </div>
-                  <div className="h-10 rounded-md bg-gray-100 animate-pulse max-w-md" />
-                  <div className="space-y-2">
-                    {Array.from({ length: 4 }).map((_, i) => (
-                      <div key={i} className="h-11 rounded-md bg-gray-100 animate-pulse" />
-                    ))}
-                  </div>
-                </div>
+                <PainelCarregando
+                  titulo="Carregando boletos gerados"
+                  detalhe={
+                    mesVencimentoBoletos && mesVencimentoBoletos !== "todos"
+                      ? `Buscando faturas com vencimento em ${formatarMesAnoResumo(mesVencimentoBoletos)}. Em grupos grandes isso pode levar alguns segundos.`
+                      : "Buscando o histórico de faturas deste grupo."
+                  }
+                />
               ) : boletosGrupo.length === 0 ? (
                 <p className="text-sm text-gray-500 py-6 text-center">
                   Nenhum boleto gerado ainda para este grupo neste contexto. Após gerar, o histórico aparece aqui.
@@ -1571,15 +1636,17 @@ function FaturaGerarPageContent() {
               </Card>
             )}
 
-            {/* Clientes: liberado após o carregamento dos boletos (evita ordem errada de competência no lote) */}
-            {grupoSelecionado && !loadingBoletos && (
+            {grupoSelecionado && (
               <Card className="rounded-md">
-            <CardHeader className="space-y-2">
+            <CardHeader className="space-y-4">
               <div className="flex items-start justify-between gap-3">
-                <CardTitle className="flex items-center gap-2 text-lg">
-                  <Banknote className="h-5 w-5" />
-                  Clientes do Grupo
-                </CardTitle>
+                <div>
+                  <CardTitle className="flex items-center gap-2 text-lg">
+                    <Banknote className="h-5 w-5" />
+                    Clientes do grupo
+                  </CardTitle>
+                  <p className="text-sm font-medium text-gray-800 mt-1">{grupoSelecionado.nome}</p>
+                </div>
                 <Button
                   type="button"
                   size="sm"
@@ -1600,130 +1667,145 @@ function FaturaGerarPageContent() {
                   )}
                 </Button>
               </div>
-              <p className="text-sm font-medium text-gray-800">{grupoSelecionado.nome}</p>
-              <p className="text-sm text-gray-500 font-normal">
-                Lista titulares <strong className="font-medium text-gray-700">ainda sem fatura no mês</strong>.
-                Quem já teve boleto gerado (mesmo se o lote for interrompido) sai desta lista e aparece em Boletos gerados.
-                Em grupos grandes a geração segue em etapas; se parar, continue só com os pendentes.
-              </p>
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                <Button
+
+              <div className="grid grid-cols-2 gap-2 rounded-lg bg-slate-100 p-1">
+                <button
                   type="button"
-                  size="sm"
-                  variant={listaClientesAba === "elegiveis" ? "default" : "outline"}
-                  className={listaClientesAba === "elegiveis" ? "bg-[#0F172A] hover:bg-[#1E293B]" : ""}
-                  onClick={() => {
-                    setListaClientesAba("elegiveis")
-                    setPaginaClientes(1)
-                    desmarcarTodosLote()
-                  }}
-                >
-                  Prontos para gerar ({clientesFiltradosElegiveisGerar.length})
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={listaClientesAba === "isolados" ? "default" : "outline"}
-                  className={listaClientesAba === "isolados" ? "bg-amber-700 hover:bg-amber-800" : ""}
-                  onClick={() => {
-                    setListaClientesAba("isolados")
-                    setPaginaClientes(1)
-                    desmarcarTodosLote()
-                  }}
-                >
-                  Isolados para revisão ({clientesIsoladosFiltrados.length})
-                </Button>
-              </div>
-              {clientesDisponiveisLoteFiltrados.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 pt-2">
-                  <span className="text-sm text-gray-600">
-                    {selecionadosParaLote.length} de {clientesDisponiveisLoteFiltrados.length} selecionados
-                    {filtroDiaVencimento !== "todos" && (
-                      <span className="text-gray-500"> (vencimento dia {filtroDiaVencimento})</span>
-                    )}
-                  </span>
-                  <Button type="button" variant="outline" size="sm" onClick={selecionarTodosLote}>
-                    <CheckSquare className="h-4 w-4 mr-1" />
-                    Selecionar todos
-                  </Button>
-                  <Button type="button" variant="outline" size="sm" onClick={desmarcarTodosLote}>
-                    <Square className="h-4 w-4 mr-1" />
-                    Desmarcar
-                  </Button>
-                  {listaClientesAba === "elegiveis" ? (
-                    <>
-                      <Button type="button" variant="outline" size="sm" onClick={() => abrirModalIsolar("selecionados")} disabled={selecionadosParaLote.length === 0}>
-                        <UserX className="h-4 w-4 mr-1" />
-                        Isolar selecionados
-                      </Button>
-                      <Button type="button" variant="outline" size="sm" onClick={() => abrirModalIsolar("layout")}>
-                        <Upload className="h-4 w-4 mr-1" />
-                        Isolar por planilha
-                      </Button>
-                      <Button type="button" variant="outline" size="sm" onClick={() => abrirModalIsolar("data")}>
-                        <CalendarRange className="h-4 w-4 mr-1" />
-                        Isolar por data
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={abrirModalLote}
-                        disabled={selecionadosParaLote.length === 0 || financeirasAtivas.length === 0}
-                        className="bg-[#0F172A] hover:bg-[#1E293B] text-white"
-                      >
-                        <Banknote className="h-4 w-4 mr-1" />
-                        Gerar em lote ({selecionadosParaLote.length})
-                      </Button>
-                    </>
-                  ) : (
-                    <>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={selecionadosParaLote.length === 0 || isolando}
-                        onClick={() =>
-                          void enviarIsolamento({
-                            acao: "liberar",
-                            cliente_ids: selecionadosParaLote.map((c) => c.cliente_administradora_id),
-                          })
-                        }
-                      >
-                        <UserCheck className="h-4 w-4 mr-1" />
-                        Liberar selecionados
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={abrirModalLote}
-                        disabled={selecionadosParaLote.length === 0 || financeirasAtivas.length === 0}
-                        className="bg-amber-700 hover:bg-amber-800 text-white"
-                      >
-                        <Banknote className="h-4 w-4 mr-1" />
-                        Gerar isolados ({selecionadosParaLote.length})
-                      </Button>
-                    </>
+                  onClick={() => trocarAbaClientes("elegiveis")}
+                  className={cn(
+                    "rounded-md px-3 py-2.5 text-sm font-medium transition-colors",
+                    listaClientesAba === "elegiveis"
+                      ? "bg-white text-slate-900 shadow-sm"
+                      : "text-slate-600 hover:text-slate-900"
                   )}
+                >
+                  Prontos para gerar
+                  <span className="ml-1 tabular-nums text-slate-500">
+                    ({loadingClientes || loadingBoletos ? "…" : clientesFiltradosElegiveisGerar.length})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => trocarAbaClientes("isolados")}
+                  className={cn(
+                    "rounded-md px-3 py-2.5 text-sm font-medium transition-colors",
+                    listaClientesAba === "isolados"
+                      ? "bg-white text-amber-900 shadow-sm"
+                      : "text-slate-600 hover:text-slate-900"
+                  )}
+                >
+                  Isolados para revisão
+                  <span className="ml-1 tabular-nums text-slate-500">
+                    ({loadingClientes || loadingBoletos ? "…" : clientesIsoladosFiltrados.length})
+                  </span>
+                </button>
+              </div>
+
+              <p className="text-xs text-gray-500 leading-relaxed">
+                {listaClientesAba === "isolados"
+                  ? "Titulares separados para revisar valor ou cadastro. Não entram no lote principal até serem liberados."
+                  : "Titulares ainda sem fatura neste mês. Quem já gerou boleto aparece acima, em Boletos gerados."}
+              </p>
+
+              {clientesDisponiveisLoteFiltrados.length > 0 && !loadingBoletos && !loadingClientes && (
+                <div className="flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50/80 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm text-slate-700">
+                      <span className="font-semibold tabular-nums">{selecionadosParaLote.length}</span>
+                      <span className="text-slate-500"> de {clientesDisponiveisLoteFiltrados.length} selecionados</span>
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button type="button" variant="outline" size="sm" onClick={selecionarTodosLote}>
+                        <CheckSquare className="h-4 w-4 mr-1" />
+                        Selecionar todos
+                      </Button>
+                      <Button type="button" variant="outline" size="sm" onClick={desmarcarTodosLote}>
+                        <Square className="h-4 w-4 mr-1" />
+                        Limpar seleção
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-3">
+                    {listaClientesAba === "elegiveis" ? (
+                      <>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button type="button" variant="outline" size="sm">
+                              <UserX className="h-4 w-4 mr-1" />
+                              Isolar da geração
+                              <ChevronDown className="h-4 w-4 ml-1" />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="start" className="w-56">
+                            <DropdownMenuItem
+                              disabled={selecionadosParaLote.length === 0}
+                              onClick={() => abrirModalIsolar("selecionados")}
+                            >
+                              Isolar selecionados
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => abrirModalIsolar("layout")}>
+                              Por planilha (nome e CPF)
+                            </DropdownMenuItem>
+                            <DropdownMenuItem onClick={() => abrirModalIsolar("data")}>
+                              Por data de entrada
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={abrirModalLote}
+                          disabled={selecionadosParaLote.length === 0 || financeirasAtivas.length === 0}
+                          className="bg-[#0F172A] hover:bg-[#1E293B] text-white ml-auto"
+                        >
+                          <Banknote className="h-4 w-4 mr-1" />
+                          Gerar em lote ({selecionadosParaLote.length})
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={selecionadosParaLote.length === 0 || isolando}
+                          onClick={() =>
+                            void enviarIsolamento({
+                              acao: "liberar",
+                              cliente_ids: selecionadosParaLote.map((c) => c.cliente_administradora_id),
+                            })
+                          }
+                        >
+                          {isolando ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <UserCheck className="h-4 w-4 mr-1" />}
+                          Liberar selecionados
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={abrirModalLote}
+                          disabled={selecionadosParaLote.length === 0 || financeirasAtivas.length === 0}
+                          className="bg-amber-700 hover:bg-amber-800 text-white ml-auto"
+                        >
+                          <Banknote className="h-4 w-4 mr-1" />
+                          Gerar isolados ({selecionadosParaLote.length})
+                        </Button>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
             </CardHeader>
-            {!clientesMinimizado && <CardContent>
-              {loadingClientes ? (
-                <div className="space-y-4 py-2">
-                  <div className="flex items-center gap-2 text-sm text-slate-600">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Carregando clientes do grupo...
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div className="h-10 rounded-md bg-gray-100 animate-pulse" />
-                    <div className="h-10 rounded-md bg-gray-100 animate-pulse" />
-                  </div>
-                  <div className="space-y-2">
-                    {Array.from({ length: 6 }).map((_, i) => (
-                      <div key={i} className="h-12 rounded-md bg-gray-100 animate-pulse" />
-                    ))}
-                  </div>
-                </div>
+            {!clientesMinimizado && <CardContent className="relative">
+              {loadingBoletos ? (
+                <PainelCarregando
+                  titulo="Separando gerados e pendentes"
+                  detalhe="Aguarde os boletos do mês para não misturar quem já faturou com quem ainda pode gerar."
+                />
+              ) : loadingClientes ? (
+                <PainelCarregando
+                  titulo="Carregando titulares do grupo"
+                  detalhe="Em grupos grandes a lista de clientes pode levar alguns segundos."
+                />
               ) : erroCarregarClientes ? (
                 <Alert variant="warning" className="py-3">
                   <AlertTriangle className="h-4 w-4" />
@@ -1968,6 +2050,19 @@ function FaturaGerarPageContent() {
                       </div>
                     </>
                   )}
+                </div>
+              )}
+              {(isPendingAba || isolando) && (
+                <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-white/80 backdrop-blur-[1px]">
+                  <Loader2 className="h-7 w-7 animate-spin text-slate-700" />
+                  <p className="text-sm font-medium text-slate-800">
+                    {isolando
+                      ? "Atualizando isolamento…"
+                      : (abaDestinoPendente || listaClientesAba) === "isolados"
+                        ? "Abrindo isolados para revisão…"
+                        : "Abrindo prontos para gerar…"}
+                  </p>
+                  <p className="text-xs text-slate-500">Montando a lista desta aba</p>
                 </div>
               )}
             </CardContent>}
