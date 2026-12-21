@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import { gerarBoletoAdministradora } from "@/lib/gerar-boleto-administradora"
+import { carregarVidasGrupoParaIsolamento, clienteIdsIsolados } from "@/lib/isolamento-faturamento"
 
 export const maxDuration = 300
 
@@ -21,6 +22,8 @@ export async function POST(request: NextRequest) {
       vencimento,
       taxa_administracao,
       clientes,
+      incluir_isolados,
+      grupo_id,
     } = body
 
     if (
@@ -39,6 +42,17 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    const incluirIsolados = incluir_isolados === true || incluir_isolados === "true"
+    let isolados = new Set<string>()
+    if (!incluirIsolados && grupo_id) {
+      try {
+        const vidas = await carregarVidasGrupoParaIsolamento(String(grupo_id), String(administradora_id))
+        isolados = clienteIdsIsolados(vidas)
+      } catch (e) {
+        console.warn("[gerar-boletos-lote] não foi possível carregar isolamento:", e)
+      }
+    }
+
     const results: Array<{
       success: boolean
       cliente_administradora_id: string
@@ -54,6 +68,16 @@ export async function POST(request: NextRequest) {
     }> = []
 
     for (const c of clientes) {
+      const caId = String(c.cliente_administradora_id || "").trim()
+      if (!incluirIsolados && (isolados.has(caId) || isolados.has(String(c.id || "")))) {
+        results.push({
+          success: false,
+          cliente_administradora_id: caId,
+          cliente_nome: c.cliente_nome,
+          error: "Cliente isolado para revisão — não entra na geração em lote. Libere o isolamento ou gere pela lista Isolados.",
+        })
+        continue
+      }
       const valor = Number(c.valor ?? c.valor_mensal ?? 0)
       if (isNaN(valor) || valor <= 0) {
         results.push({
@@ -78,6 +102,10 @@ export async function POST(request: NextRequest) {
         descricao: c.descricao || undefined,
         cliente_nome: c.cliente_nome || undefined,
         cliente_email: c.cliente_email || undefined,
+        aplicar_pro_rata: c.aplicar_pro_rata === true,
+        dias_ativos: c.dias_ativos,
+        valor_cheio: c.valor_cheio,
+        liberar_isolamento: incluirIsolados || c.liberar_isolamento === true,
       }
 
       try {

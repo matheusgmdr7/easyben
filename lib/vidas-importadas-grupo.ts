@@ -31,7 +31,7 @@ export async function carregarVidasImportadasDoGrupo(
   }
 
   let r = await todasPaginas(
-    "id, nome, cpf, valor_mensal, emails, dados_adicionais, cliente_administradora_id, tipo, cpf_titular, produto_id, plano, idade, acomodacao, ativo"
+    "id, nome, cpf, valor_mensal, emails, dados_adicionais, cliente_administradora_id, tipo, cpf_titular, produto_id, plano, idade, acomodacao, ativo, created_at"
   )
   if (!r.error) return r.rows
 

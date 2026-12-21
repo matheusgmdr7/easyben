@@ -2,6 +2,13 @@ import { NextRequest, NextResponse } from "next/server"
 import { supabaseAdmin } from "@/lib/supabase-admin"
 import { resolveTenantIdForAdministradora } from "@/lib/resolve-tenant-administradora"
 import { carregarVidasImportadasDoGrupo } from "@/lib/vidas-importadas-grupo"
+import {
+  extrairDataEntradaVida,
+  lerIsolamento,
+  titularDaFamilia,
+  idsFamiliaPorVida,
+} from "@/lib/isolamento-faturamento"
+import { sugerirDiasAtivos } from "@/lib/desconto-pro-rata-fatura"
 
 export const maxDuration = 60
 
@@ -119,6 +126,11 @@ export async function GET(
       produto_nome?: string
       dependentes_nomes?: string[]
       dia_vencimento?: string
+      isolado_faturamento?: boolean
+      isolamento_motivo?: string | null
+      isolamento_origem?: string | null
+      data_entrada?: string | null
+      dias_ativos_sugeridos?: number
     }> = []
 
     /** Evita duplicar o mesmo titular: a linha via `vidas_importadas` já soma dependentes; a via vínculo CA só traz valor do cadastro/view. */
@@ -466,6 +478,32 @@ export async function GET(
           dia_vencimento: ca.dia_vencimento ? String(ca.dia_vencimento).padStart(2, "0") : undefined,
         })
       }
+    }
+
+    const vidasRec = vidas as Array<RegistroGenerico>
+    for (const row of resultado) {
+      const ca = String(row.cliente_administradora_id || "").trim()
+      const semente =
+        vidasRec.find((v) => String(v.cliente_administradora_id || "").trim() === ca) ||
+        vidasRec.find((v) => String(v.id || "") === String(row.id || "")) ||
+        vidasRec.find((v) => `vida:${String(v.id || "")}` === ca)
+      if (!semente) continue
+      const titular = titularDaFamilia(vidasRec, semente)
+      const famIds = idsFamiliaPorVida(vidasRec, titular)
+      const fam = vidasRec.filter((v) => v.id && famIds.has(String(v.id)))
+      let isolamento = null as ReturnType<typeof lerIsolamento>
+      let dataEntrada: string | null = null
+      for (const v of fam) {
+        const iso = lerIsolamento(v.dados_adicionais)
+        if (iso?.ativo && !isolamento) isolamento = iso
+        const d = extrairDataEntradaVida(v)
+        if (d && (!dataEntrada || d < dataEntrada)) dataEntrada = d
+      }
+      row.isolado_faturamento = Boolean(isolamento?.ativo)
+      row.isolamento_motivo = isolamento?.motivo ?? null
+      row.isolamento_origem = isolamento?.origem ?? null
+      row.data_entrada = dataEntrada
+      row.dias_ativos_sugeridos = sugerirDiasAtivos(dataEntrada)
     }
 
     return NextResponse.json(resultado)

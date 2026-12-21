@@ -8,6 +8,7 @@ import {
   valorProdutoComCacheFaixas,
 } from "@/lib/calcular-valor-produto"
 import { carregarMatriculasPorClienteAdministradora, resolverMatriculaVida } from "@/lib/matricula-beneficiario"
+import { lerIsolamento } from "@/lib/isolamento-faturamento"
 
 export interface LinhaFaturamento {
   id: string
@@ -110,7 +111,12 @@ export async function GET(request: NextRequest) {
       from += PAGE_SIZE
     }
 
-    const vidasAtivas = allVidas.filter((v) => (v as any).ativo !== false)
+    const incluirIsolados = searchParams.get("incluir_isolados") === "true"
+    const vidasAtivas = allVidas.filter((v) => {
+      if ((v as { ativo?: boolean }).ativo === false) return false
+      if (incluirIsolados) return true
+      return !lerIsolamento((v as { dados_adicionais?: unknown }).dados_adicionais)?.ativo
+    })
     if (vidasAtivas.length === 0) {
       return NextResponse.json({
         grupo_id: grupoId,

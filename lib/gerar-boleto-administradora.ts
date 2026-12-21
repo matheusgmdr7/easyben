@@ -9,6 +9,12 @@ import type { AsaasCustomer, AsaasCharge } from "@/services/asaas-service"
 import { FaturasService } from "@/services/faturas-service"
 import { gatewayAsaasComoNoBanco } from "@/lib/fatura-filtro-financeira"
 import { dispararPrimeiroBoletoGeradoSafe } from "@/lib/whatsapp-billing/trigger-hooks"
+import { calcularProRataFatura, textoDescricaoProRata } from "@/lib/desconto-pro-rata-fatura"
+import {
+  carregarVidasGrupoParaIsolamento,
+  gravarIsolamentoNasVidas,
+  vidaIdsPorClienteAdministradora,
+} from "@/lib/isolamento-faturamento"
 
 /** Telefone em `telefones` (JSONB) ou chaves comuns em `dados_adicionais`. */
 function extrairTelefoneBeneficiario(telefones: unknown, dadosAdicionais: unknown): string {
@@ -345,6 +351,10 @@ export async function gerarBoletoAdministradora(body: Record<string, unknown>): 
       taxa_administracao: bodyTaxaAdministracao,
       permitir_duplicata_mes: bodyPermitirDuplicataMes,
       motivo_segunda_via: bodyMotivoSegundaVia,
+      aplicar_pro_rata: bodyAplicarProRata,
+      dias_ativos: bodyDiasAtivos,
+      valor_cheio: bodyValorCheio,
+      liberar_isolamento: bodyLiberarIsolamento,
     } = body
 
     const permitirDuplicataMes = bodyPermitirDuplicataMes === true || bodyPermitirDuplicataMes === "true"
@@ -366,7 +376,10 @@ export async function gerarBoletoAdministradora(body: Record<string, unknown>): 
     const tenantId = administradora_id
       ? await resolveTenantIdForAdministradora(String(administradora_id))
       : await getCurrentTenantId()
-    const valorNum = Number(valor)
+    const aplicarProRata = bodyAplicarProRata === true || bodyAplicarProRata === "true"
+    const valorCheioNum = Number(bodyValorCheio ?? valor)
+    const proRata = aplicarProRata ? calcularProRataFatura(valorCheioNum, bodyDiasAtivos) : null
+    const valorNum = proRata ? proRata.valorCobrado : Number(valor)
     if (isNaN(valorNum) || valorNum <= 0) {
       return NextResponse.json({ error: "Valor inválido" }, { status: 400 })
     }
@@ -394,8 +407,7 @@ export async function gerarBoletoAdministradora(body: Record<string, unknown>): 
         }
       }
     }
-    // Fonte de verdade do boleto: `valor` enviado pelo modal/lote (permite desconto pontual).
-    // O cálculo familiar (titular + deps) só entra em descrição e sync de cadastro — nunca sobrescreve o Asaas.
+    // Fonte de verdade do boleto: `valor` (ou pró-rata pontual). Cadastro/mensalidade não é alterado.
     let valorTotalBoleto = valorNum + taxaAdministracao
     let valorCadastroFamiliar: number | null = null
     log("Valor boleto", { valor_base: valorNum, taxa_administracao: taxaAdministracao, valor_total: valorTotalBoleto })
@@ -836,6 +848,11 @@ export async function gerarBoletoAdministradora(body: Record<string, unknown>): 
       descricaoBoleto = partes.length > 0 ? partes.join(". ") : `Mensalidade - ${nome || "Cliente"}`
     }
 
+    if (proRata) {
+      const txt = textoDescricaoProRata(proRata)
+      if (txt) descricaoBoleto = descricaoBoleto ? `${descricaoBoleto}. ${txt}` : txt
+    }
+
     if (permitirDuplicataMes && faturaMesExistente) {
       const prefixoSegundaVia = motivoSegundaVia
         ? `[Segunda via] ${motivoSegundaVia}`
@@ -928,6 +945,25 @@ export async function gerarBoletoAdministradora(body: Record<string, unknown>): 
       upd.colunasOmitidas.includes("gateway_nome") || upd.colunasOmitidas.includes("financeira_id")
         ? "Execute no Supabase scripts/adicionar-colunas-boleto-faturas.sql e scripts/adicionar-coluna-financeira-id-faturas.sql; sem essas colunas o filtro por financeira no dashboard não enxerga a fatura."
         : undefined
+
+    const deveLiberarIsolamento = bodyLiberarIsolamento === true || bodyLiberarIsolamento === "true"
+    if (deveLiberarIsolamento && cliente_administradora_id) {
+      try {
+        const grupoIdVida = String((await supabaseAdmin
+          .from("vidas_importadas")
+          .select("grupo_id")
+          .eq("cliente_administradora_id", idParaFatura)
+          .limit(1)
+          .maybeSingle()).data?.grupo_id || "")
+        if (grupoIdVida) {
+          const vidasGrupo = await carregarVidasGrupoParaIsolamento(grupoIdVida, String(administradora_id))
+          const ids = vidaIdsPorClienteAdministradora(vidasGrupo, [String(idParaFatura)])
+          if (ids.length) await gravarIsolamentoNasVidas({ vidaIds: ids, isolamento: null })
+        }
+      } catch (libErr) {
+        log("AVISO: não foi possível liberar isolamento após gerar boleto", libErr)
+      }
+    }
 
     dispararPrimeiroBoletoGeradoSafe({
       faturaId: fatura.id,

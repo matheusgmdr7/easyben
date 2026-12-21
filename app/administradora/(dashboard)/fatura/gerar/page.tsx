@@ -53,8 +53,16 @@ import {
   CalendarRange,
   AlertCircle,
   CircleDashed,
+  Upload,
+  UserX,
+  UserCheck,
 } from "lucide-react"
 import { formatarMoeda, formatarData, formatarDataHora } from "@/utils/formatters"
+import {
+  calcularProRataFatura,
+  sugerirDiasAtivos,
+  DIAS_BASE_MES_PRO_RATA,
+} from "@/lib/desconto-pro-rata-fatura"
 
 interface ClienteFatura {
   id: string
@@ -66,6 +74,11 @@ interface ClienteFatura {
   produto_nome?: string
   dependentes_nomes?: string[]
   dia_vencimento?: string
+  isolado_faturamento?: boolean
+  isolamento_motivo?: string | null
+  isolamento_origem?: string | null
+  data_entrada?: string | null
+  dias_ativos_sugeridos?: number
 }
 
 interface BoletoGrupo {
@@ -190,6 +203,20 @@ function FaturaGerarPageContent() {
   const [boletosMinimizado, setBoletosMinimizado] = useState(false)
   const [clientesMinimizado, setClientesMinimizado] = useState(false)
   /** Progresso durante geração em lote (chunks sequenciais). */
+  const [listaClientesAba, setListaClientesAba] = useState<"elegiveis" | "isolados">("elegiveis")
+  const [modalIsolarOpen, setModalIsolarOpen] = useState(false)
+  const [modoIsolar, setModoIsolar] = useState<"selecionados" | "layout" | "data" | "extras">("selecionados")
+  const [motivoIsolar, setMotivoIsolar] = useState("")
+  const [dataEntradaDe, setDataEntradaDe] = useState("")
+  const [dataEntradaAte, setDataEntradaAte] = useState("")
+  const [isolando, setIsolando] = useState(false)
+  const [arquivoLayoutNome, setArquivoLayoutNome] = useState("")
+  const [linhasLayout, setLinhasLayout] = useState<Array<{ nome: string; cpf: string }>>([])
+  const [criterioSemValor, setCriterioSemValor] = useState(false)
+  const [criterioSemCpf, setCriterioSemCpf] = useState(false)
+  const [aplicarProRata, setAplicarProRata] = useState(false)
+  const [diasAtivosStr, setDiasAtivosStr] = useState(String(DIAS_BASE_MES_PRO_RATA))
+  const [aplicarProRataLote, setAplicarProRataLote] = useState(false)
   const [progressoLote, setProgressoLote] = useState<{
     total: number
     processados: number
@@ -301,6 +328,7 @@ function FaturaGerarPageContent() {
     )
     setPaginaBoletos(1)
     setPaginaClientes(1)
+    setListaClientesAba("elegiveis")
     await carregarBoletosDoGrupo(grupo.id, { silent: true })
     await carregarClientesDoGrupo(grupo.id, { silent: true })
   }
@@ -334,6 +362,8 @@ function FaturaGerarPageContent() {
       partes.push(`${qtdDeps} dependente(s): ${(cliente.dependentes_nomes ?? []).join(", ")}`)
     }
     setDescricao(partes.join(". "))
+    setAplicarProRata(false)
+    setDiasAtivosStr(String(cliente.dias_ativos_sugeridos || DIAS_BASE_MES_PRO_RATA))
     setMotivoSegundaVia("")
     setConfirmarSegundaVia(false)
     setSegundaViaInfo(null)
@@ -466,8 +496,14 @@ function FaturaGerarPageContent() {
           administradora_id: administradoraId,
           financeira_id: financeiraId,
           cliente_administradora_id: clienteSelecionado.cliente_administradora_id,
-          valor: valorNum,
+          valor: aplicarProRata
+            ? calcularProRataFatura(valorNum, diasAtivosStr).valorCobrado
+            : valorNum,
           vencimento: vencimento.trim().slice(0, 10),
+          aplicar_pro_rata: aplicarProRata,
+          dias_ativos: aplicarProRata ? Number(diasAtivosStr) : undefined,
+          valor_cheio: aplicarProRata ? valorNum : undefined,
+          liberar_isolamento: true,
           dia_vencimento: clienteSelecionado.dia_vencimento || draftDiaVencimento[clienteSelecionado.id] || undefined,
           descricao: descricao || undefined,
           cliente_nome: clienteSelecionado.cliente_nome || undefined,
@@ -772,21 +808,29 @@ function FaturaGerarPageContent() {
       return (a.cliente_nome || "").localeCompare(b.cliente_nome || "", "pt-BR", { sensitivity: "base" })
     })
 
-  /** Só titulares ainda sem fatura no mês de competência (mesmo critério do lote / API). Quem já faturou aparece no card Boletos. */
-  const clientesFiltradosElegiveisGerar = clientesFiltrados.filter((c) => !clienteJaFaturadoNoMesCompetencia(c))
+  const clientesIsoladosFiltrados = clientesFiltrados.filter(
+    (c) => Boolean(c.isolado_faturamento) && !clienteJaFaturadoNoMesCompetencia(c)
+  )
+
+  /** Só titulares ainda sem fatura no mês de competência, fora do isolamento. */
+  const clientesFiltradosElegiveisGerar = clientesFiltrados.filter(
+    (c) => !clienteJaFaturadoNoMesCompetencia(c) && !c.isolado_faturamento
+  )
+
+  const clientesDaAba =
+    listaClientesAba === "isolados" ? clientesIsoladosFiltrados : clientesFiltradosElegiveisGerar
 
   const totalPaginasClientes = Math.max(
     1,
-    Math.ceil(clientesFiltradosElegiveisGerar.length / itensPorPaginaClientes)
+    Math.ceil(clientesDaAba.length / itensPorPaginaClientes)
   )
   const paginaClientesClamp = Math.min(paginaClientes, totalPaginasClientes)
-  const clientesPaginados = clientesFiltradosElegiveisGerar.slice(
+  const clientesPaginados = clientesDaAba.slice(
     (paginaClientesClamp - 1) * itensPorPaginaClientes,
     paginaClientesClamp * itensPorPaginaClientes
   )
 
-  /** Elegíveis para lote = mesma lista exibida no card (apenas sem fatura no mês). */
-  const clientesDisponiveisLoteFiltrados = clientesFiltradosElegiveisGerar
+  const clientesDisponiveisLoteFiltrados = clientesDaAba
   const selecionadosParaLote = clientesDisponiveisLoteFiltrados.filter(
     (c) => selecionadosLote.has(c.id) || selecionadosLote.has(c.cliente_administradora_id)
   )
@@ -819,23 +863,108 @@ function FaturaGerarPageContent() {
     setFinanceiraLote("")
     setVencimentoLote("")
     setTaxaLote("")
+    setAplicarProRataLote(false)
     setModalLoteOpen(true)
   }
 
   function montarClientesPayloadLote(clientesLote: ClienteFatura[]) {
-    return clientesLote.map((c) => ({
-      cliente_administradora_id: c.cliente_administradora_id,
-      valor: c.valor_mensal ?? 0,
-      cliente_nome: c.cliente_nome,
-      cliente_email: c.cliente_email,
-      descricao: [
-        c.produto_nome && `Produto: ${c.produto_nome}`,
-        `Titular: ${c.cliente_nome || "—"}`,
-        c.dependentes_nomes?.length ? `${c.dependentes_nomes.length} dependente(s): ${c.dependentes_nomes.join(", ")}` : "",
-      ]
-        .filter(Boolean)
-        .join(". "),
-    }))
+    return clientesLote.map((c) => {
+      const cheio = Number(c.valor_mensal ?? 0)
+      const dias = c.dias_ativos_sugeridos || sugerirDiasAtivos(c.data_entrada, vencimentoLote)
+      const pr = aplicarProRataLote ? calcularProRataFatura(cheio, dias) : null
+      return {
+        cliente_administradora_id: c.cliente_administradora_id,
+        valor: pr ? pr.valorCobrado : cheio,
+        valor_cheio: cheio,
+        aplicar_pro_rata: Boolean(pr && pr.desconto > 0),
+        dias_ativos: pr?.diasAtivos,
+        cliente_nome: c.cliente_nome,
+        cliente_email: c.cliente_email,
+        descricao: [
+          c.produto_nome && `Produto: ${c.produto_nome}`,
+          `Titular: ${c.cliente_nome || "—"}`,
+          c.dependentes_nomes?.length ? `${c.dependentes_nomes.length} dependente(s): ${c.dependentes_nomes.join(", ")}` : "",
+        ]
+          .filter(Boolean)
+          .join(". "),
+      }
+    })
+  }
+
+  async function enviarIsolamento(payload: Record<string, unknown>) {
+    if (!administradoraId || !grupoSelecionado) return
+    setIsolando(true)
+    try {
+      const res = await fetch("/api/administradora/fatura/isolamento", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          administradora_id: administradoraId,
+          grupo_id: grupoSelecionado.id,
+          ...payload,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error((data as { error?: string }).error || "Erro ao atualizar isolamento")
+      const afetados = Number((data as { vidas_afetadas?: number }).vidas_afetadas || 0)
+      const nao = Array.isArray((data as { nao_encontrados?: unknown[] }).nao_encontrados)
+        ? (data as { nao_encontrados: unknown[] }).nao_encontrados.length
+        : 0
+      if ((data as { acao?: string }).acao === "liberar") {
+        toast.success(`${afetados} vida(s) liberada(s) para a geração de faturas.`)
+      } else {
+        toast.success(`${afetados} vida(s) isolada(s) da geração.`)
+        if (nao > 0) toast.info(`${nao} linha(s) da planilha não encontradas no grupo.`)
+      }
+      setModalIsolarOpen(false)
+      setLinhasLayout([])
+      setArquivoLayoutNome("")
+      await carregarClientesDoGrupo(grupoSelecionado.id, { silent: true })
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : "Erro no isolamento")
+    } finally {
+      setIsolando(false)
+    }
+  }
+
+  function abrirModalIsolar(modo: typeof modoIsolar) {
+    setModoIsolar(modo)
+    setMotivoIsolar("")
+    setModalIsolarOpen(true)
+  }
+
+  async function lerPlanilhaIsolamento(file: File) {
+    try {
+      const XLSX = await import("xlsx")
+      const isCsv = /\.csv$/i.test(file.name) || file.type.includes("csv")
+      let wb
+      if (isCsv) {
+        const text = await file.text()
+        wb = XLSX.read(text, { type: "string", raw: true })
+      } else {
+        const buf = await file.arrayBuffer()
+        wb = XLSX.read(buf, { type: "array" })
+      }
+      const sheet = wb.Sheets[wb.SheetNames[0]]
+      const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: "" })
+      const linhas = rows
+        .map((r) => {
+          const keys = Object.keys(r)
+          const cpfKey = keys.find((k) => /cpf/i.test(k)) || keys[1]
+          const nomeKey = keys.find((k) => /nome/i.test(k)) || keys[0]
+          return {
+            nome: String(nomeKey ? r[nomeKey] : "").trim(),
+            cpf: String(cpfKey ? r[cpfKey] : "").trim(),
+          }
+        })
+        .filter((l) => l.cpf || l.nome)
+      setLinhasLayout(linhas)
+      setArquivoLayoutNome(file.name)
+      if (linhas.length === 0) toast.error("Não encontrei nome/CPF na planilha.")
+      else toast.success(`${linhas.length} linha(s) lida(s) da planilha.`)
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : "Falha ao ler o arquivo")
+    }
   }
 
   async function gerarBoletosLote() {
@@ -870,6 +999,8 @@ function FaturaGerarPageContent() {
           financeira_id: financeiraLote,
           vencimento: vencimentoLote.trim().slice(0, 10),
           taxa_administracao: taxaNum > 0 ? taxaNum : undefined,
+          grupo_id: grupoSelecionado?.id,
+          incluir_isolados: listaClientesAba === "isolados",
           clientes: montarClientesPayloadLote(clientesChunk),
         }),
       })
@@ -1401,9 +1532,36 @@ function FaturaGerarPageContent() {
               </div>
               <p className="text-sm font-medium text-gray-800">{grupoSelecionado.nome}</p>
               <p className="text-sm text-gray-500 font-normal">
-                Lista apenas titulares <strong className="font-medium text-gray-700">ainda sem fatura no mês de competência</strong> (quem já foi faturado aparece no card Boletos do grupo). O valor inclui titular e dependentes. Ao gerar boleto, a taxa de administração é somada.
-                O filtro &quot;Dia 01 / Dia 10&quot; restringe por dia vinculado; use &quot;Todos os vencimentos&quot; para ver quem ainda não tem dia 01/10 gravado. &quot;Selecionar todos&quot; considera todos os titulares elegíveis após busca e filtro de dia. A ordem prioriza quem já tem dia 01 ou 10.
+                Lista titulares <strong className="font-medium text-gray-700">ainda sem fatura no mês</strong>. Use o isolamento para deixar quem precisa de revisão fora do lote, sem travar o restante do grupo. O desconto pró-rata (mensalidade ÷ 30 × dias ativos) é pontual e não altera o cadastro.
               </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={listaClientesAba === "elegiveis" ? "default" : "outline"}
+                  className={listaClientesAba === "elegiveis" ? "bg-[#0F172A] hover:bg-[#1E293B]" : ""}
+                  onClick={() => {
+                    setListaClientesAba("elegiveis")
+                    setPaginaClientes(1)
+                    desmarcarTodosLote()
+                  }}
+                >
+                  Prontos para gerar ({clientesFiltradosElegiveisGerar.length})
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={listaClientesAba === "isolados" ? "default" : "outline"}
+                  className={listaClientesAba === "isolados" ? "bg-amber-700 hover:bg-amber-800" : ""}
+                  onClick={() => {
+                    setListaClientesAba("isolados")
+                    setPaginaClientes(1)
+                    desmarcarTodosLote()
+                  }}
+                >
+                  Isolados para revisão ({clientesIsoladosFiltrados.length})
+                </Button>
+              </div>
               {clientesDisponiveisLoteFiltrados.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2 pt-2">
                   <span className="text-sm text-gray-600">
@@ -1420,16 +1578,60 @@ function FaturaGerarPageContent() {
                     <Square className="h-4 w-4 mr-1" />
                     Desmarcar
                   </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={abrirModalLote}
-                    disabled={selecionadosParaLote.length === 0 || financeirasAtivas.length === 0}
-                    className="bg-[#0F172A] hover:bg-[#1E293B] text-white"
-                  >
-                    <Banknote className="h-4 w-4 mr-1" />
-                    Gerar em lote ({selecionadosParaLote.length})
-                  </Button>
+                  {listaClientesAba === "elegiveis" ? (
+                    <>
+                      <Button type="button" variant="outline" size="sm" onClick={() => abrirModalIsolar("selecionados")} disabled={selecionadosParaLote.length === 0}>
+                        <UserX className="h-4 w-4 mr-1" />
+                        Isolar selecionados
+                      </Button>
+                      <Button type="button" variant="outline" size="sm" onClick={() => abrirModalIsolar("layout")}>
+                        <Upload className="h-4 w-4 mr-1" />
+                        Isolar por planilha
+                      </Button>
+                      <Button type="button" variant="outline" size="sm" onClick={() => abrirModalIsolar("data")}>
+                        <CalendarRange className="h-4 w-4 mr-1" />
+                        Isolar por data
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={abrirModalLote}
+                        disabled={selecionadosParaLote.length === 0 || financeirasAtivas.length === 0}
+                        className="bg-[#0F172A] hover:bg-[#1E293B] text-white"
+                      >
+                        <Banknote className="h-4 w-4 mr-1" />
+                        Gerar em lote ({selecionadosParaLote.length})
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={selecionadosParaLote.length === 0 || isolando}
+                        onClick={() =>
+                          void enviarIsolamento({
+                            acao: "liberar",
+                            cliente_ids: selecionadosParaLote.map((c) => c.cliente_administradora_id),
+                          })
+                        }
+                      >
+                        <UserCheck className="h-4 w-4 mr-1" />
+                        Liberar selecionados
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={abrirModalLote}
+                        disabled={selecionadosParaLote.length === 0 || financeirasAtivas.length === 0}
+                        className="bg-amber-700 hover:bg-amber-800 text-white"
+                      >
+                        <Banknote className="h-4 w-4 mr-1" />
+                        Gerar isolados ({selecionadosParaLote.length})
+                      </Button>
+                    </>
+                  )}
                 </div>
               )}
             </CardHeader>
@@ -1523,13 +1725,17 @@ function FaturaGerarPageContent() {
                         </p>
                       )}
                     </div>
-                  ) : clientesFiltradosElegiveisGerar.length === 0 ? (
+                  ) : clientesDaAba.length === 0 ? (
                     <div className="py-6 text-center space-y-2">
                       <p className="text-sm text-gray-700 font-medium">
-                        Nenhum titular disponível para nova fatura no mês de competência atual.
+                        {listaClientesAba === "isolados"
+                          ? "Nenhum titular isolado com os filtros atuais."
+                          : "Nenhum titular disponível para nova fatura no mês de competência atual."}
                       </p>
                       <p className="text-xs text-gray-500 max-w-lg mx-auto">
-                        Todos os titulares que aparecem com os filtros atuais já possuem boleto/fatura com vencimento nesse mês. Consulte ou edite no card <span className="font-medium">Boletos do grupo</span> acima.
+                        {listaClientesAba === "isolados"
+                          ? "Isole pela planilha, pela data de entrada ou pelos selecionados para revisão sem atrasar o lote do grupo."
+                          : "Todos os titulares visíveis já possuem boleto neste mês ou estão isolados para revisão."}
                       </p>
                     </div>
                   ) : (
@@ -1568,6 +1774,16 @@ function FaturaGerarPageContent() {
                                     {c.dependentes_nomes && c.dependentes_nomes.length > 0 && (
                                       <span className="block text-xs text-gray-500 break-words">Dependentes: {c.dependentes_nomes.join(", ")}</span>
                                     )}
+                                    {c.isolado_faturamento && (
+                                      <span className="mt-1 inline-flex rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+                                        Isolado{c.isolamento_motivo ? ` · ${c.isolamento_motivo}` : ""}
+                                      </span>
+                                    )}
+                                    {c.data_entrada && (
+                                      <span className="block text-xs text-gray-400">
+                                        Entrada {formatarData(c.data_entrada)} · {c.dias_ativos_sugeridos ?? "—"} dia(s) sugerido(s)
+                                      </span>
+                                    )}
                                     {c.cliente_email && !c.produto_nome && (
                                       <span className="block text-xs text-gray-500 break-all">{c.cliente_email}</span>
                                     )}
@@ -1602,6 +1818,37 @@ function FaturaGerarPageContent() {
                                           </Button>
                                         </>
                                       )}
+                                      {listaClientesAba === "isolados" ? (
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          disabled={isolando}
+                                          onClick={() =>
+                                            void enviarIsolamento({
+                                              acao: "liberar",
+                                              cliente_ids: [c.cliente_administradora_id],
+                                            })
+                                          }
+                                        >
+                                          Liberar
+                                        </Button>
+                                      ) : (
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          disabled={isolando}
+                                          onClick={() =>
+                                            void enviarIsolamento({
+                                              acao: "isolar",
+                                              origem: "manual",
+                                              motivo: "Isolado manualmente na geração",
+                                              cliente_ids: [c.cliente_administradora_id],
+                                            })
+                                          }
+                                        >
+                                          Isolar
+                                        </Button>
+                                      )}
                                       <Button
                                         size="sm"
                                         onClick={() => abrirModal(c)}
@@ -1621,7 +1868,7 @@ function FaturaGerarPageContent() {
 
                       <div className="flex items-center justify-between pt-2">
                         <p className="text-sm text-gray-500">
-                          Mostrando {clientesPaginados.length} de {clientesFiltradosElegiveisGerar.length} titular(es) elegível(is) à geração
+                          Mostrando {clientesPaginados.length} de {clientesDaAba.length} titular(es)
                         </p>
                         <div className="flex items-center gap-2">
                           <Button
@@ -1759,13 +2006,50 @@ function FaturaGerarPageContent() {
                       />
                     </div>
                   </div>
-                  {(valor || taxaAdministracao) && (
-                    <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                  <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-3 space-y-2">
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <Checkbox
+                        checked={aplicarProRata}
+                        onCheckedChange={(v) => setAplicarProRata(v === true)}
+                        className="mt-0.5"
+                      />
+                      <span className="text-sm text-slate-800 leading-snug">
+                        Aplicar desconto pontual (pró-rata). Valor cobrado = mensalidade ÷ 30 × dias ativos. Não altera a mensalidade cadastrada.
+                      </span>
+                    </label>
+                    {aplicarProRata && (
+                      <div className="grid grid-cols-2 gap-3 pl-6">
+                        <div>
+                          <Label className="text-xs">Dias ativos</Label>
+                          <Input
+                            type="number"
+                            min={1}
+                            max={30}
+                            value={diasAtivosStr}
+                            onChange={(e) => setDiasAtivosStr(e.target.value)}
+                            className="mt-1 h-9"
+                          />
+                        </div>
+                        {(() => {
+                          const cheio = parseFloat(String(valor).replace(",", ".")) || 0
+                          const pr = calcularProRataFatura(cheio, diasAtivosStr)
+                          const taxa = parseFloat(String(taxaAdministracao).replace(",", ".")) || 0
+                          return (
+                            <div className="text-xs text-slate-600 space-y-0.5 pt-5">
+                              <p>Valor cheio: {formatarMoeda(pr.valorCheio)}</p>
+                              <p>Desconto: {formatarMoeda(pr.desconto)}</p>
+                              <p className="font-semibold text-slate-900">Cobrado: {formatarMoeda(pr.valorCobrado + taxa)}</p>
+                            </div>
+                          )
+                        })()}
+                      </div>
+                    )}
+                    {(valor || taxaAdministracao) && !aplicarProRata && (
                       <p className="text-sm font-semibold text-gray-900">
                         Total da fatura: {formatarMoeda((parseFloat(String(valor).replace(",", ".")) || 0) + (parseFloat(String(taxaAdministracao).replace(",", ".")) || 0))}
                       </p>
-                    </div>
-                  )}
+                    )}
+                  </div>
                   <div>
                     <Label className="text-sm">Descrição (opcional)</Label>
                     <Input
@@ -1963,6 +2247,16 @@ function FaturaGerarPageContent() {
                 className="mt-1.5 h-10"
               />
             </div>
+            <label className="flex items-start gap-2 cursor-pointer rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+              <Checkbox
+                checked={aplicarProRataLote}
+                onCheckedChange={(v) => setAplicarProRataLote(v === true)}
+                className="mt-0.5"
+              />
+              <span className="text-sm text-slate-800 leading-snug">
+                Aplicar pró-rata pontual em cada boleto (mensalidade ÷ 30 × dias ativos desde a entrada). Só nesta geração.
+              </span>
+            </label>
             {gerandoLote && progressoLote && (
               <div className="rounded-xl border border-slate-200 bg-gradient-to-br from-slate-50 to-white p-4 shadow-sm space-y-3 overflow-hidden">
                 <div className="flex items-center gap-3">
@@ -2077,6 +2371,103 @@ function FaturaGerarPageContent() {
                 )}
               </Button>
             )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={modalIsolarOpen} onOpenChange={setModalIsolarOpen}>
+        <DialogContent className="sm:max-w-lg rounded-xl">
+          <DialogHeader>
+            <DialogTitle>
+              {modoIsolar === "layout"
+                ? "Isolar por planilha"
+                : modoIsolar === "data"
+                  ? "Isolar por data de entrada"
+                  : "Isolar selecionados"}
+            </DialogTitle>
+            <DialogDescription>
+              Quem for isolado sai da geração em lote até ser liberado ou ter o boleto gerado.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div>
+              <Label className="text-sm">Motivo (opcional)</Label>
+              <Input
+                value={motivoIsolar}
+                onChange={(e) => setMotivoIsolar(e.target.value)}
+                placeholder="Ex.: revisar valor, aguardar matrícula"
+                className="mt-1.5 h-10"
+              />
+            </div>
+            {modoIsolar === "layout" && (
+              <div className="space-y-2">
+                <Label className="text-sm">Arquivo com nome e CPF (CSV ou Excel)</Label>
+                <Input
+                  type="file"
+                  accept=".csv,.xlsx,.xls"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) void lerPlanilhaIsolamento(f)
+                  }}
+                />
+                {arquivoLayoutNome && (
+                  <p className="text-xs text-slate-600">
+                    {arquivoLayoutNome} · {linhasLayout.length} linha(s)
+                  </p>
+                )}
+              </div>
+            )}
+            {modoIsolar === "data" && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-sm">Entraram a partir de</Label>
+                  <Input type="date" value={dataEntradaDe} onChange={(e) => setDataEntradaDe(e.target.value)} className="mt-1.5 h-10" />
+                </div>
+                <div>
+                  <Label className="text-sm">Até</Label>
+                  <Input type="date" value={dataEntradaAte} onChange={(e) => setDataEntradaAte(e.target.value)} className="mt-1.5 h-10" />
+                </div>
+              </div>
+            )}
+            {modoIsolar === "selecionados" && (
+              <p className="text-sm text-slate-600">{selecionadosParaLote.length} titular(es) serão isolados.</p>
+            )}
+            <div className="flex flex-col gap-2 text-sm">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <Checkbox checked={criterioSemValor} onCheckedChange={(v) => setCriterioSemValor(v === true)} />
+                Incluir também titulares sem valor mensal
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <Checkbox checked={criterioSemCpf} onCheckedChange={(v) => setCriterioSemCpf(v === true)} />
+                Incluir também titulares sem CPF
+              </label>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setModalIsolarOpen(false)} disabled={isolando}>
+              Cancelar
+            </Button>
+            <Button
+              disabled={isolando}
+              className="bg-amber-700 hover:bg-amber-800"
+              onClick={() => {
+                const extras = [
+                  ...(criterioSemValor ? ["sem_valor"] : []),
+                  ...(criterioSemCpf ? ["sem_cpf"] : []),
+                ]
+                void enviarIsolamento({
+                  acao: "isolar",
+                  origem: modoIsolar === "layout" ? "layout" : modoIsolar === "data" ? "data_entrada" : "manual",
+                  motivo: motivoIsolar,
+                  cliente_ids: modoIsolar === "selecionados" ? selecionadosParaLote.map((c) => c.cliente_administradora_id) : [],
+                  linhas_layout: modoIsolar === "layout" ? linhasLayout : [],
+                  criterio_data: modoIsolar === "data" ? { de: dataEntradaDe || undefined, ate: dataEntradaAte || undefined } : undefined,
+                  criterios_extras: extras,
+                })
+              }}
+            >
+              {isolando ? "Isolando…" : "Isolar da geração"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
