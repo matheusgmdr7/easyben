@@ -806,9 +806,12 @@ function FaturaGerarPageContent() {
   const mesesOpcoesBoletos = useMemo(() => {
     const set = new Set<string>()
     const hoje = new Date()
+    const ym = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`
+    for (let i = 36; i >= 1; i--) {
+      set.add(ym(new Date(hoje.getFullYear(), hoje.getMonth() + i, 1)))
+    }
     for (let i = 0; i < 36; i++) {
-      const d = new Date(hoje.getFullYear(), hoje.getMonth() - i, 1)
-      set.add(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`)
+      set.add(ym(new Date(hoje.getFullYear(), hoje.getMonth() - i, 1)))
     }
     for (const b of boletosGrupo) {
       const m = obterAnoMes(b.data_vencimento)
